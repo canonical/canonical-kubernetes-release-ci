@@ -46,10 +46,14 @@ on:
     secrets:
       SNAPSTORE_AUTH_TOKEN:
         required: true
+
+env:
+  DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
 jobs:
   test-proposal-e2e:
     name: E2E tests on ${{ matrix.lxd-image}}
     runs-on: ${{ fromJson(inputs.runner-labels) }}
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -65,16 +69,19 @@ jobs:
         with:
           python-version-file: '.python-version'
       - name: Install uv
-        uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv tool install tox --with tox-uv
       - name: Setup LXD
         uses: canonical/setup-lxd@a3c85fc6fb7fff43fcfeae87659e41a8f635b7dd # v0.1.3
+        timeout-minutes: 15
         with:
           channel: ${{ inputs.lxd-channel }}
           bridges: "lxdbr0,dualstack-br0,ipv6-br0"
       - name: Download snap revision ${{ inputs.revision }}
         run: |
-          snap download k8s --revision=${{ inputs.revision }} --basename k8s
+          tox -e runner -- \
+            scripts/promote_tracks.py download-snap \
+            --revision "${{ inputs.revision }}"
       - name: Run e2e tests on ${{matrix.lxd-image}}
         env:
           TEST_SUBSTRATE: lxd
@@ -82,8 +89,7 @@ jobs:
           TEST_LXD_IMAGE: ${{ matrix.lxd-image }}
         run: |
           tox -e runner -- \
-          scripts/promote_tracks.py \
-            ${{ inputs.dry_run && ' --dry-run' || '' }} \
+            scripts/promote_tracks.py $DRY_RUN_FLAG \
             test e2e \
             --branch="${{ inputs.branch }}" \
             --next-risk="${{ inputs.next-risk }}"
@@ -101,6 +107,7 @@ jobs:
   test-proposal-upgrade:
     name: ${{ join(matrix.upgrade-channels, ' to ')}} on ${{ matrix.lxd-image}}
     runs-on: ${{ fromJson(inputs.runner-labels) }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -117,10 +124,11 @@ jobs:
         with:
           python-version-file: '.python-version'
       - name: Install uv
-        uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv tool install tox --with tox-uv
       - name: Setup LXD
         uses: canonical/setup-lxd@a3c85fc6fb7fff43fcfeae87659e41a8f635b7dd # v0.1.3
+        timeout-minutes: 15
         with:
           channel: ${{ inputs.lxd-channel }}
           bridges: "lxdbr0,dualstack-br0,ipv6-br0"
@@ -129,14 +137,9 @@ jobs:
           TEST_SUBSTRATE: lxd
           TEST_LXD_IMAGE: ${{ matrix.lxd-image }}
           TEST_VERSION_UPGRADE_CHANNELS: ${{ join(matrix.upgrade-channels, ' ') }}
-          # Upgrading from 1.30 is not supported.
-          TEST_VERSION_UPGRADE_MIN_RELEASE: "1.31"
-          TEST_DEFAULT_WAIT_RETRIES: 200
-          TEST_DEFAULT_WAIT_DELAY_S: 10
         run: |
           tox -e runner -- \
-          scripts/promote_tracks.py \
-            ${{ inputs.dry_run && ' --dry-run' || '' }} \
+            scripts/promote_tracks.py $DRY_RUN_FLAG \
             test upgrade \
             --branch="${{ inputs.branch }}"
       - name: Upload inspection reports
@@ -152,6 +155,7 @@ jobs:
   promote-proposal:
     name: Promote ${{ inputs.revision }} to ${{ inputs.snap-channel }}
     runs-on: ${{ fromJson(inputs.runner-labels) }}
+    timeout-minutes: 30
     needs: [test-proposal-upgrade, test-proposal-e2e]
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -159,16 +163,16 @@ jobs:
       with:
         python-version-file: '.python-version'
     - name: Install uv
-      uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
     - run: uv tool install tox --with tox-uv
-    - run: sudo snap install snapcraft --classic
+    - name: Install snapcraft
+      run: tox -e runner -- scripts/promote_tracks.py $DRY_RUN_FLAG install-snapcraft
     - name: Promote
       env:
         SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPSTORE_AUTH_TOKEN }}
       run: |
-          tox -e runner -- \
-          scripts/promote_tracks.py \
-          ${{ inputs.dry_run && ' --dry-run' || '' }} \
+        tox -e runner -- \
+          scripts/promote_tracks.py $DRY_RUN_FLAG \
           promote \
           --snap-revision="${{ inputs.revision }}" \
           --snap-channel="${{ inputs.snap-channel }}"

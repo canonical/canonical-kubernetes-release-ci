@@ -1,35 +1,85 @@
-"""Utility functions for interacting with GitHub Actions runners."""
+"""Utility functions for interacting with GitHub."""
 
-REPO_RUNNER_LABEL_MAP = {
-    "amd64": "X64",
-    "arm64": "ARM64",
-}
+import logging
+import os
+from typing import Dict
 
-# Self-hosted runner base image to pin our jobs to.
-#
-# Our promotion/upgrade tests run LXD containers directly on the runner's
-# host kernel (no nested virtualization), so the container's AppArmor
-# tooling must be compatible with the host kernel's AppArmor ABI. Ubuntu
-# 20.04 LXD containers ship an old apparmor_parser (2.13.3) that cannot
-# parse the AppArmor profile protocol used by Noble (24.04) or Resolute
-# (26.04) host kernels, which causes container creation to fail with:
-#   "apparmor_parser: Unable to replace ... Profile doesn't conform to
-#   protocol": exit status 185
-# This has been observed to reliably break `cilium-operator` (and other
-# pods) on Noble/Resolute hosts, while Jammy (22.04) and Focal (20.04)
-# hosts run all of our supported LXD images (20.04/22.04/24.04) without
-# issue. Pin to Jammy until the AppArmor incompatibility is resolved
-# upstream or we no longer test ubuntu:20.04 LXD images.
-RUNNER_OS_LABEL = "jammy"
+import requests
 
-# Excludes FIPS/tiobe/private-endpoint specialty pools, which also match `jammy` but aren't general-purpose.
-RUNNER_FLAVOR_LABEL = "generic"
+LOG = logging.getLogger(__name__)
+
+GITHUB_API_URL = "https://api.github.com"
+DEFAULT_REPO = "canonical/k8s-snap"
+REQUEST_TIMEOUT = 10
 
 
-def arch_to_gh_labels(arch: str, self_hosted: bool = False) -> list[str]:
-    labels = []
-    if label := REPO_RUNNER_LABEL_MAP.get(arch):
-        labels.append(label)
-    if self_hosted:
-        labels.extend(["self-hosted", RUNNER_OS_LABEL, RUNNER_FLAVOR_LABEL])
-    return labels
+def _request_headers() -> Dict[str, str]:
+    """Authenticate via GITHUB_TOKEN if set (avoids the 60 req/hr anonymous limit)."""
+    token = os.environ.get("GITHUB_TOKEN")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def is_ancestor(
+    ancestor_sha: str,
+    descendant_sha: str,
+    repo: str = DEFAULT_REPO,
+    timeout: int = REQUEST_TIMEOUT,
+) -> bool:
+    """Return True if ancestor_sha is an ancestor of descendant_sha in GitHub repo.
+
+    Queries GitHub Compare API:
+        GET /repos/{repo}/compare/{ancestor_sha}...{descendant_sha}
+
+    Returns:
+        True if descendant contains ancestor ('ahead' or 'identical').
+        False if descendant does not contain ancestor ('behind' or 'diverged'),
+        or on API error / missing SHA.
+
+    """
+    if not ancestor_sha or not descendant_sha:
+        LOG.warning(
+            "Missing commit SHA for comparison: ancestor=%s, descendant=%s",
+            ancestor_sha,
+            descendant_sha,
+        )
+        return False
+
+    if ancestor_sha == descendant_sha:
+        return True
+
+    url = f"{GITHUB_API_URL}/repos/{repo}/compare/{ancestor_sha}...{descendant_sha}"
+    try:
+        resp = requests.get(url, headers=_request_headers(), timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            LOG.warning(
+                "Unexpected GitHub compare response type %s for %s...%s in %s",
+                type(data).__name__,
+                ancestor_sha,
+                descendant_sha,
+                repo,
+            )
+            return False
+        status = data.get("status")
+        if status in ("ahead", "identical"):
+            return True
+        if status in ("behind", "diverged"):
+            return False
+        LOG.warning(
+            "Unexpected GitHub compare status %r between %s and %s in %s",
+            status,
+            ancestor_sha,
+            descendant_sha,
+            repo,
+        )
+        return False
+    except (requests.RequestException, ValueError) as e:
+        LOG.warning(
+            "GitHub compare API request failed for %s...%s in %s: %s",
+            ancestor_sha,
+            descendant_sha,
+            repo,
+            e,
+        )
+        return False

@@ -1,14 +1,37 @@
 import argparse
 import contextlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
 import unittest.mock as mock
+from pathlib import Path
+from typing import Optional
 
 import promote_tracks
 import pytest
 from freezegun import freeze_time
+from util import promotion_matrix
 
 MOCK_BRANCH = "branchy-mcbranchface"
 MOCK_TRACK = "1.31-tracky"
 MOCK_SERIES = ["capricorn", "aquarius", "pisces"]
+MOCK_RUNNERS = {"amd64": "runny-mcrunnerface", "arm64": "runny-armrunnerface"}
+MOCK_PROFILES = [
+    promotion_matrix.Profile(
+        runs_on=MOCK_RUNNERS,
+        lxd_series={
+            "beta": MOCK_SERIES,
+            "candidate": MOCK_SERIES[-1:],
+            "stable": MOCK_SERIES[-1:],
+        },
+    )
+]
+PATCH_PROFILES = mock.patch(
+    "promote_tracks.promotion_matrix.load_profiles", new=mock.Mock(return_value=MOCK_PROFILES)
+)
 args = argparse.Namespace(
     dry_run=False,
     loglevel="INFO",
@@ -29,10 +52,12 @@ def reset_args():
 
 
 @pytest.fixture(autouse=True)
-def branch_from_track():
-    with mock.patch("util.lp.branch_from_track") as mocked:
-        mocked.return_value = MOCK_BRANCH
-        yield mocked
+def lp_track_mocks():
+    with (
+        mock.patch("util.lp.branch_from_track", return_value=MOCK_BRANCH) as mocked_branch,
+        mock.patch("util.lp.recipe_for_track", return_value=None),
+    ):
+        yield mocked_branch
 
 
 def _create_channel(track: str, risk: str, revision: int, date="2000-01-01", arch="amd64"):
@@ -67,7 +92,7 @@ def _expected_proposals(track, next_risk, risk, revision, upgrade_channels=None)
             "name": f"k8s-1.31-tracky/{next_risk}-amd64",
             "next-risk": next_risk,
             "revision": revision,
-            "runner-labels": ["X64", "self-hosted", "jammy", "generic"],
+            "runner-labels": [MOCK_RUNNERS["amd64"]],
             "snap-channel": f"{track}/{next_risk}",
             "track": track,
             "upgrade-channels": upgrade_channels,
@@ -104,7 +129,7 @@ def _mock_k8s_versions(latest_stable: str = "v1.33.0"):
         ("candidate", "stable", "2000-01-02"),
     ],
 )
-@mock.patch("promote_tracks.SERIES", MOCK_SERIES)
+@PATCH_PROFILES
 def test_risk_promotable(risk, next_risk, now):
     with (
         freeze_time(now),
@@ -198,7 +223,7 @@ def test_parse_ignore_track_rejects_invalid_ceiling():
         ("1.40-classic", [r"1\.\d+-classic:edge"], True),  # Lowest ceiling
     ],
 )
-@mock.patch("promote_tracks.SERIES", MOCK_SERIES)
+@PATCH_PROFILES
 def test_ignore_tracks_ceiling(track, ignored_entries, expected_held_at_candidate):
     with (
         freeze_time("2000-01-02"),
@@ -214,7 +239,7 @@ def test_ignore_tracks_ceiling(track, ignored_entries, expected_held_at_candidat
     )
 
 
-@mock.patch("promote_tracks.SERIES", MOCK_SERIES)
+@PATCH_PROFILES
 def test_ignore_tracks_ceiling_allows_promotion_up_to_ceiling():
     # A track capped at beta must still be promoted edge->beta: reaching the
     # ceiling exactly is allowed, only exceeding it is blocked.
@@ -238,7 +263,7 @@ def test_ignore_tracks_most_restrictive_wins():
     assert proposals == [], "Explicit freeze must not be loosened by a laxer built-in cap"
 
 
-@mock.patch("promote_tracks.SERIES", MOCK_SERIES)
+@PATCH_PROFILES
 def test_ignore_tracks_ceiling_does_not_block_lower_risks():
     # A track held at candidate must still be promoted through edge/beta/candidate.
     with (
@@ -251,7 +276,7 @@ def test_ignore_tracks_ceiling_does_not_block_lower_risks():
     assert proposals == _expected_proposals(MOCK_TRACK, "candidate", "beta", 2)
 
 
-@mock.patch("promote_tracks.SERIES", MOCK_SERIES)
+@PATCH_PROFILES
 def test_ignore_tracks_ceiling_holds_new_stable_bootstrap():
     # A track held at candidate must not take the "new stable upstream release"
     # fast path either: it must still be promoted one purgatory-gated step at a
@@ -268,7 +293,117 @@ def test_ignore_tracks_ceiling_holds_new_stable_bootstrap():
     )
 
 
-@mock.patch("promote_tracks.SERIES", MOCK_SERIES)
+@PATCH_PROFILES
+def test_edge_skipped_and_retried_when_recipe_ahead_with_failed_build():
+    failed_build = mock.Mock(
+        arch_tag="amd64",
+        buildstate="Failed to build",
+        can_be_retried=True,
+        revision_id=None,
+        store_upload_revision=None,
+        store_upload_status="Unscheduled",
+    )
+    stale_edge_build = mock.Mock(
+        arch_tag="amd64",
+        buildstate="Successfully built",
+        can_be_retried=False,
+        revision_id="e5aec773" * 5,
+        store_upload_revision=2,
+        store_upload_status="Uploaded",
+    )
+    recipe = mock.Mock(
+        git_ref=mock.Mock(commit_sha1="b5634b2f" * 5),
+        builds=[failed_build, stale_edge_build],
+    )
+
+    with (
+        freeze_time("2000-01-02"),
+        _make_channel_map(MOCK_TRACK, "edge", extra_risk="stable"),
+        _mock_k8s_versions(),
+        mock.patch("util.lp.recipe_for_track", return_value=recipe),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    failed_build.retry.assert_called_once_with()
+    assert proposals == []
+
+
+@PATCH_PROFILES
+@mock.patch("util.gh.requests.get")
+def test_edge_promoted_when_edge_build_descends_from_recipe_git_ref(mock_get):
+    mock_resp = mock.Mock()
+    mock_resp.json.return_value = {"status": "ahead"}
+    mock_get.return_value = mock_resp
+
+    edge_build = mock.Mock(
+        arch_tag="amd64",
+        buildstate="Successfully built",
+        can_be_retried=False,
+        revision_id="cd66c8a238" * 4,
+        store_upload_revision=2,
+        store_upload_status="Uploaded",
+    )
+    recipe = mock.Mock(
+        git_ref=mock.Mock(commit_sha1="6434d09971" * 4),
+        builds=[edge_build],
+    )
+
+    with (
+        freeze_time("2000-01-02"),
+        _make_channel_map(MOCK_TRACK, "edge", extra_risk="stable"),
+        _mock_k8s_versions(),
+        mock.patch("util.lp.recipe_for_track", return_value=recipe),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    assert proposals == _expected_proposals(MOCK_TRACK, "beta", "edge", 2)
+
+
+@pytest.mark.parametrize("risk, next_risk", [("beta", "candidate"), ("candidate", "stable")])
+@PATCH_PROFILES
+def test_non_edge_risks_still_promote_when_recipe_git_ref_ahead(risk, next_risk):
+    failed_build = mock.Mock(
+        arch_tag="amd64",
+        buildstate="Failed to build",
+        can_be_retried=True,
+        revision_id=None,
+        store_upload_revision=None,
+        store_upload_status="Unscheduled",
+    )
+    recipe = mock.Mock(
+        git_ref=mock.Mock(commit_sha1="b5634b2f" * 5),
+        builds=[failed_build],
+    )
+
+    with (
+        freeze_time("2000-01-02"),
+        _make_channel_map(MOCK_TRACK, risk, extra_risk="stable"),
+        _mock_k8s_versions(),
+        mock.patch("util.lp.recipe_for_track", return_value=recipe),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    assert proposals == _expected_proposals(MOCK_TRACK, next_risk, risk, 2)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["promote_tracks.py", "--dry-run", "propose", "--gh-action"],
+        ["promote_tracks.py", "propose", "--gh-action", "--dry-run"],
+    ],
+)
+def test_main_propose_dry_run_flag_positions(argv, monkeypatch: pytest.MonkeyPatch):
+    captured: list[bool] = []
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(promote_tracks, "create_proposal", lambda a: captured.append(a.dry_run))
+
+    promote_tracks.main()
+
+    assert captured == [True]
+
+
+@PATCH_PROFILES
 def test_new_stable():
     # In this scenario, the channel version matches the latest stable.
     with _make_channel_map(MOCK_TRACK, "edge"), _mock_k8s_versions("v1.31.0"):
@@ -288,3 +423,466 @@ def test_new_stable():
         )[0],
     ]
     assert proposals == exp_proposals
+
+
+def _make_squashfs_snap(tmp_path: Path, bom: dict | None = None) -> Path:
+    if not shutil.which("mksquashfs") or not shutil.which("unsquashfs"):
+        pytest.skip("squashfs-tools not installed")
+    root = tmp_path / "snap-root"
+    root.mkdir()
+    if bom is not None:
+        (root / "bom.json").write_text(json.dumps(bom))
+    else:
+        (root / "placeholder").write_text("no bom")
+    snap_path = tmp_path / "k8s.snap"
+    subprocess.run(
+        ["mksquashfs", str(root), str(snap_path), "-noappend", "-quiet"],
+        check=True,
+    )
+    return snap_path
+
+
+def _make_snap_git_repo(tmp_path: Path, branch: str = "release-1.35") -> tuple[Path, str, str]:
+    remote = tmp_path / "k8s-snap.git"
+    remote.mkdir()
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "PATH": "/usr/bin:/bin",
+    }
+    subprocess.run(["git", "init", "-b", branch], cwd=remote, env=git_env, check=True)
+    tests_dir = remote / "tests" / "integration" / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_smoke.py").write_text("# initial\n")
+    subprocess.run(["git", "add", "."], cwd=remote, env=git_env, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "snap build commit"], cwd=remote, env=git_env, check=True
+    )
+    snap_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=remote, text=True).strip()
+
+    (tests_dir / "test_new_head_only.py").write_text("# merged after snap built\n")
+    subprocess.run(["git", "add", "."], cwd=remote, env=git_env, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "post-build commit"], cwd=remote, env=git_env, check=True
+    )
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=remote, text=True).strip()
+    return remote, snap_sha, head_sha
+
+
+def test_execute_e2e_test_pins_to_snap_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    remote, snap_sha, head_sha = _make_snap_git_repo(tmp_path)
+    assert snap_sha != head_sha
+    snap_path = _make_squashfs_snap(
+        tmp_path, {"k8s": {"version": "release-1.35", "revision": snap_sha}}
+    )
+    monkeypatch.setenv("TEST_SNAP", str(snap_path))
+    monkeypatch.setattr(promote_tracks.util, "SNAP_REPO", f"file://{remote}")
+
+    checked_out_commits: list[str] = []
+    real_run = subprocess.run
+
+    def fake_tox_run(cmd, *run_args, **run_kwargs):
+        if cmd and cmd[0] == "tox" and "--version" not in cmd:
+            cwd = Path(run_kwargs["cwd"])
+            checked_out = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=cwd, text=True
+            ).strip()
+            checked_out_commits.append(checked_out)
+            assert not (cwd / "tests" / "test_new_head_only.py").exists()
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd and cmd[0] == "tox":
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *run_args, **run_kwargs)
+
+    e2e_args = argparse.Namespace(branch="release-1.35", next_risk="beta")
+    with mock.patch("promote_tracks.subprocess.run", side_effect=fake_tox_run):
+        promote_tracks.execute_e2e_test(e2e_args)
+
+    assert checked_out_commits == [snap_sha]
+
+
+def test_execute_e2e_test_falls_back_to_branch_when_bom_missing_or_commit_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    remote, _, head_sha = _make_snap_git_repo(tmp_path)
+    monkeypatch.setattr(promote_tracks.util, "SNAP_REPO", f"file://{remote}")
+
+    # Unreachable commit in bom.json must fall back to branch HEAD rather than aborting.
+    snap_path = _make_squashfs_snap(
+        tmp_path,
+        {"k8s": {"version": "release-1.35", "revision": "deadbeef" * 5}},
+    )
+    monkeypatch.setenv("TEST_SNAP", str(snap_path))
+
+    checked_out_commits: list[str] = []
+    real_run = subprocess.run
+
+    def fake_tox_run(cmd, *run_args, **run_kwargs):
+        if cmd and cmd[0] == "tox" and "--version" not in cmd:
+            checked_out = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=run_kwargs["cwd"], text=True
+            ).strip()
+            checked_out_commits.append(checked_out)
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd and cmd[0] == "tox":
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *run_args, **run_kwargs)
+
+    e2e_args = argparse.Namespace(branch="release-1.35", next_risk="beta")
+    with mock.patch("promote_tracks.subprocess.run", side_effect=fake_tox_run):
+        promote_tracks.execute_e2e_test(e2e_args)
+
+    assert checked_out_commits == [head_sha]
+
+    # Missing bom.json or non-SHA revision also falls back to branch HEAD.
+    no_bom_dir = tmp_path / "no-bom"
+    no_bom_dir.mkdir()
+    assert promote_tracks._snap_commit(str(_make_squashfs_snap(no_bom_dir, None))) is None
+    bad_sha_dir = tmp_path / "bad-sha"
+    bad_sha_dir.mkdir()
+    bad_snap = _make_squashfs_snap(bad_sha_dir, {"k8s": {"revision": "not-a-sha"}})
+    assert promote_tracks._snap_commit(str(bad_snap)) is None
+    assert promote_tracks._snap_commit(None) is None
+
+
+def test_execute_e2e_test_does_not_rerun_on_branch_when_tox_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    remote, snap_sha, _ = _make_snap_git_repo(tmp_path)
+    snap_path = _make_squashfs_snap(
+        tmp_path, {"k8s": {"version": "release-1.35", "revision": snap_sha}}
+    )
+    monkeypatch.setenv("TEST_SNAP", str(snap_path))
+    monkeypatch.setattr(promote_tracks.util, "SNAP_REPO", f"file://{remote}")
+
+    tox_invocations = 0
+    real_run = subprocess.run
+
+    def failing_tox_run(cmd, *run_args, **run_kwargs):
+        nonlocal tox_invocations
+        if cmd and cmd[0] == "tox" and "--version" not in cmd:
+            tox_invocations += 1
+            raise subprocess.CalledProcessError(1, cmd)
+        if cmd and cmd[0] == "tox":
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *run_args, **run_kwargs)
+
+    e2e_args = argparse.Namespace(branch="release-1.35", next_risk="beta")
+    with (
+        mock.patch("promote_tracks.subprocess.run", side_effect=failing_tox_run),
+        pytest.raises(promote_tracks.ProposalTestError),
+    ):
+        promote_tracks.execute_e2e_test(e2e_args)
+
+    assert tox_invocations == 1
+
+
+def test_auto_promotion_ignore_tracks_constant():
+    assert r"1\.36-classic:candidate" in promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS
+    assert r"1\.37-classic:candidate" in promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS
+    assert r"^1\.\d{2}$" in promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS
+
+
+def test_resolve_propose_inputs(monkeypatch: pytest.MonkeyPatch):
+    # Test scheduled event defaults
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    resolved = promote_tracks.resolve_propose_inputs(argparse.Namespace())
+    assert resolved.days_in_edge_risk == promote_tracks.DAYS_TO_STAY_IN_EDGE
+    assert resolved.days_in_beta_risk == promote_tracks.DAYS_TO_STAY_IN_BETA
+    assert resolved.days_in_candidate_risk == promote_tracks.DAYS_TO_STAY_IN_CANDIDATE
+    assert resolved.ignore_tracks == [
+        promote_tracks._parse_ignore_track(t) for t in promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS
+    ]
+
+    # Test dispatch event with env vars
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("DAYS_IN_EDGE_RISK", "5")
+    monkeypatch.setenv("DAYS_IN_BETA_RISK", "7")
+    monkeypatch.setenv("DAYS_IN_CANDIDATE_RISK", "9")
+    monkeypatch.setenv("IGNORE_TRACKS", "1.36-classic:candidate")
+    monkeypatch.setenv("IGNORE_ARCHES", "arm64 s390x")
+
+    resolved2 = promote_tracks.resolve_propose_inputs(argparse.Namespace())
+    assert resolved2.days_in_edge_risk == 5
+    assert resolved2.days_in_beta_risk == 7
+    assert resolved2.days_in_candidate_risk == 9
+    assert resolved2.ignore_tracks == [("1.36-classic", "candidate")]
+    assert resolved2.ignore_arches == ["arm64", "s390x"]
+
+    # An explicit CLI value wins over the environment, even when it equals the default.
+    explicit = promote_tracks.build_parser().parse_args(["propose", "--days-in-beta-risk", "1"])
+    resolved3 = promote_tracks.resolve_propose_inputs(explicit)
+    assert resolved3.days_in_beta_risk == 1
+    assert resolved3.days_in_edge_risk == 5
+
+
+@pytest.mark.parametrize(
+    "event, env_tracks, cli, expected",
+    [
+        ("schedule", None, [], promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS),
+        ("workflow_dispatch", r"1\.36-classic:candidate", [], [r"1\.36-classic:candidate"]),
+        ("workflow_dispatch", None, [], []),
+        ("schedule", None, ["--ignore-tracks", "latest"], ["latest"]),
+    ],
+)
+def test_resolve_propose_inputs_from_real_parser(monkeypatch, event, env_tracks, cli, expected):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.delenv("IGNORE_TRACKS", raising=False)
+    if env_tracks:
+        monkeypatch.setenv("IGNORE_TRACKS", env_tracks)
+    args = promote_tracks.build_parser().parse_args(["propose", "--gh-action", *cli])
+
+    resolved = promote_tracks.resolve_propose_inputs(args)
+
+    assert resolved.ignore_tracks == [promote_tracks._parse_ignore_track(t) for t in expected]
+
+
+def test_resolve_propose_inputs_preserves_backslashes(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv(
+        "IGNORE_TRACKS",
+        r"^1\.\d{2}$ (?!1\.36-classic$).* 1\.36-classic:candidate",
+    )
+    test_args = argparse.Namespace()
+    resolved = promote_tracks.resolve_propose_inputs(test_args)
+
+    assert resolved.ignore_tracks == [
+        (r"^1\.\d{2}$", None),
+        (r"(?!1\.36-classic$).*", None),
+        (r"1\.36-classic", "candidate"),
+    ]
+
+    def evaluate(track: str) -> tuple[int, Optional[str]]:
+        matches = [
+            ((-1 if ceiling is None else promote_tracks.RISK_LEVELS.index(ceiling)), pattern)
+            for pattern, ceiling in resolved.ignore_tracks
+            if re.fullmatch(pattern, track)
+        ]
+        return min(matches, default=(len(promote_tracks.RISK_LEVELS) - 1, None))
+
+    # 1.36 frozen
+    res_136, _ = evaluate("1.36")
+    assert res_136 == -1
+
+    # 1.36-classic capped at candidate (matches 1\.36-classic)
+    res_136_classic, pattern_136_classic = evaluate("1.36-classic")
+    assert res_136_classic == promote_tracks.RISK_LEVELS.index("candidate")
+    assert pattern_136_classic == r"1\.36-classic"
+
+    # 1.35-classic frozen (matches (?!1\.36-classic$).*)
+    res_135_classic, pattern_135_classic = evaluate("1.35-classic")
+    assert res_135_classic == -1
+    assert pattern_135_classic == r"(?!1\.36-classic$).*"
+
+    # 1x36-classic not matched by the cap pattern 1\.36-classic
+    cap_pattern = next(p for p, c in resolved.ignore_tracks if c == "candidate")
+    assert re.fullmatch(cap_pattern, "1x36-classic") is None
+
+
+def test_install_snapcraft():
+    # Dry run returns without executing
+    with mock.patch("promote_tracks.subprocess.run") as mock_run:
+        promote_tracks.install_snapcraft(argparse.Namespace(dry_run=True))
+        mock_run.assert_not_called()
+
+    # Success run
+    with mock.patch("promote_tracks.subprocess.run") as mock_run:
+        promote_tracks.install_snapcraft(argparse.Namespace(dry_run=False))
+        assert mock_run.call_count == 1
+        assert mock_run.call_args[0][0][-3:] == ["install", "snapcraft", "--classic"]
+        assert mock_run.call_args[1] == {"timeout": 300, "check": True}
+
+    # Failure with retry and abort
+    mock_run = mock.Mock(side_effect=[subprocess.CalledProcessError(1, ["cmd"]), None, None])
+    with (
+        mock.patch("promote_tracks.subprocess.run", mock_run),
+        mock.patch("promote_tracks.wait_fixed", return_value=lambda _: 0),
+    ):
+        promote_tracks.install_snapcraft(argparse.Namespace(dry_run=False))
+        assert mock_run.call_count >= 2
+
+
+def test_download_snap(tmp_path: Path):
+    # Success run
+    with mock.patch("promote_tracks.subprocess.run") as mock_run:
+        promote_tracks.download_snap(argparse.Namespace(revision="6058", snap_name="k8s"))
+        assert mock_run.call_count == 1
+        assert mock_run.call_args[0][0][1:] == [
+            "download",
+            "k8s",
+            "--revision=6058",
+            "--basename",
+            "k8s",
+        ]
+        assert mock_run.call_args[1] == {"timeout": 600, "check": True}
+
+    # Failure with file cleanup and retry
+    mock_run = mock.Mock(side_effect=[subprocess.CalledProcessError(1, ["cmd"]), None])
+    with (
+        mock.patch("promote_tracks.subprocess.run", mock_run),
+        mock.patch("promote_tracks.wait_fixed", return_value=lambda _: 0),
+    ):
+        promote_tracks.download_snap(argparse.Namespace(revision="6058", snap_name="k8s"))
+        assert mock_run.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "preset, channels, expected",
+    [
+        (
+            {},
+            None,
+            {
+                "TEST_VERSION_UPGRADE_MIN_RELEASE": "1.31",
+                "TEST_DEFAULT_WAIT_RETRIES": "200",
+                "TEST_DEFAULT_WAIT_DELAY_S": "10",
+            },
+        ),
+        (
+            {"TEST_DEFAULT_WAIT_RETRIES": "5", "TEST_VERSION_UPGRADE_CHANNELS": "old"},
+            "1.35-classic/stable 1.36-classic/edge@6058",
+            {
+                "TEST_DEFAULT_WAIT_RETRIES": "5",
+                "TEST_VERSION_UPGRADE_CHANNELS": "1.35-classic/stable 1.36-classic/edge@6058",
+            },
+        ),
+    ],
+)
+def test_execute_upgrade_test_environment(monkeypatch, preset, channels, expected):
+    for key in (
+        "TEST_VERSION_UPGRADE_MIN_RELEASE",
+        "TEST_DEFAULT_WAIT_RETRIES",
+        "TEST_DEFAULT_WAIT_DELAY_S",
+        "TEST_VERSION_UPGRADE_CHANNELS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in preset.items():
+        monkeypatch.setenv(key, value)
+    seen = {}
+
+    def run_tox(args, tox, test_path, ref=None):
+        seen.update({k: os.environ.get(k) for k in expected})
+        assert tox == shlex.split("tox -e integration -- -k test_version_upgrades")
+
+    with mock.patch("promote_tracks._run_tox_tests", side_effect=run_tox) as mock_run:
+        promote_tracks.execute_upgrade_test(argparse.Namespace(channels=channels))
+
+    mock_run.assert_called_once()
+    assert seen == expected
+
+
+@PATCH_PROFILES
+def test_create_proposal_drops_channel_when_an_arch_is_stale():
+    snap_info = {
+        "channel-map": [
+            _create_channel("1.36-classic", "edge", 6058, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "edge", 6059, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6050, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6050, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="arm64", date="2000-01-01"),
+        ]
+    }
+
+    def mock_edge_is_stale(recipe, arch, edge_revision):
+        return arch == "amd64"
+
+    with (
+        freeze_time("2000-01-05"),
+        mock.patch("promote_tracks.snapstore.info", return_value=snap_info),
+        mock.patch("util.lp.recipe_for_track", return_value=mock.Mock()),
+        mock.patch("util.lp.retry_failed_builds", return_value=[]),
+        mock.patch("util.lp.edge_is_stale", side_effect=mock_edge_is_stale),
+        mock.patch("util.k8s.get_latest_stable", return_value="v1.36.0"),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    beta_proposals = [p for p in proposals if p["snap-channel"] == "1.36-classic/beta"]
+    assert beta_proposals == []
+
+
+@PATCH_PROFILES
+def test_create_proposal_keeps_channel_when_no_arch_is_stale():
+    snap_info = {
+        "channel-map": [
+            _create_channel("1.36-classic", "edge", 6058, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "edge", 6059, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6050, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6050, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="arm64", date="2000-01-01"),
+        ]
+    }
+
+    with (
+        freeze_time("2000-01-05"),
+        mock.patch("promote_tracks.snapstore.info", return_value=snap_info),
+        mock.patch("util.lp.recipe_for_track", return_value=mock.Mock()),
+        mock.patch("util.lp.retry_failed_builds", return_value=[]),
+        mock.patch("util.lp.edge_is_stale", return_value=False),
+        mock.patch("util.k8s.get_latest_stable", return_value="v1.36.0"),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    beta_proposals = [p for p in proposals if p["snap-channel"] == "1.36-classic/beta"]
+    assert len(beta_proposals) == 2
+    assert {p["arch"] for p in beta_proposals} == {"amd64", "arm64"}
+
+
+@PATCH_PROFILES
+def test_create_proposal_legitimately_not_needed_arch_does_not_block():
+    # amd64 already at beta revision 6058, arm64 at 6050 needing upgrade to 6058
+    snap_info = {
+        "channel-map": [
+            _create_channel("1.36-classic", "edge", 6058, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "edge", 6058, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6058, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6050, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="arm64", date="2000-01-01"),
+        ]
+    }
+
+    with (
+        freeze_time("2000-01-05"),
+        mock.patch("promote_tracks.snapstore.info", return_value=snap_info),
+        mock.patch("util.lp.recipe_for_track", return_value=mock.Mock()),
+        mock.patch("util.lp.retry_failed_builds", return_value=[]),
+        mock.patch("util.lp.edge_is_stale", return_value=False),
+        mock.patch("util.k8s.get_latest_stable", return_value="v1.36.0"),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    beta_proposals = [p for p in proposals if p["snap-channel"] == "1.36-classic/beta"]
+    assert len(beta_proposals) == 1
+    assert beta_proposals[0]["arch"] == "arm64"
+
+
+@PATCH_PROFILES
+def test_create_proposal_ignore_arches_allows_single_arch():
+    snap_info = {
+        "channel-map": [
+            _create_channel("1.36-classic", "edge", 6058, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "edge", 6059, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6050, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "beta", 6050, arch="arm64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="amd64", date="2000-01-01"),
+            _create_channel("1.36-classic", "stable", 6040, arch="arm64", date="2000-01-01"),
+        ]
+    }
+    args.ignore_arches = ["arm64"]
+
+    with (
+        freeze_time("2000-01-05"),
+        mock.patch("promote_tracks.snapstore.info", return_value=snap_info),
+        mock.patch("util.lp.recipe_for_track", return_value=mock.Mock()),
+        mock.patch("util.lp.retry_failed_builds", return_value=[]),
+        mock.patch("util.lp.edge_is_stale", return_value=False),
+        mock.patch("util.k8s.get_latest_stable", return_value="v1.36.0"),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    assert len(proposals) > 0
+    assert all(p["arch"] == "amd64" for p in proposals)

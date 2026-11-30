@@ -2,12 +2,15 @@
 """Promote revisions of the Canonical Kubernetes snap through the risk levels of each track."""
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import json
 import logging
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -15,9 +18,9 @@ from functools import cached_property
 from pathlib import Path
 from typing import Optional
 
-import util.gh as gh
 import util.k8s as k8s
 import util.lp as lp
+import util.promotion_matrix as promotion_matrix
 import util.repo as repo
 import util.snapstore as snapstore
 import util.util as util
@@ -39,14 +42,21 @@ The first stable release for each track requires blessing from SolQA and is prom
    where CEILING is one of edge, beta, or candidate.
 """
 
-SERIES = ["20.04", "22.04", "24.04", "26.04"]
-
 # Tracks matching a bare pattern are frozen (never promoted at any risk level).
 # Tracks matching a `(pattern, ceiling)` pair are capped at that risk level.
 IGNORE_TRACKS: list[tuple[str, Optional[str]]] = [
     ("latest", None),
 ]
 
+# Default ignore tracks applied for automatic scheduled promotions.
+AUTO_PROMOTION_IGNORE_TRACKS = [
+    r"^1\.\d{2}$",
+    r"^1\.\d{2}-moonray$",
+    r"^1\.30(-.*)?$",
+    r"^1\.31(-.*)?$",
+    r"1\.36-classic:candidate",
+    r"1\.37-classic:candidate",
+]
 # The snap risk levels, used to find the next risk level for a revision.
 RISK_LEVELS = ["edge", "beta", "candidate", "stable"]
 NEXT_RISK = RISK_LEVELS[1:] + [None]
@@ -204,34 +214,84 @@ def _create_channel_map():
     return channel_map
 
 
+def resolve_propose_inputs(args) -> argparse.Namespace:
+    """Resolve propose parameters from CLI arguments and environment variables."""
+    # Precedence: explicit CLI value, then workflow input from the environment, then default.
+    for attr, env_name, default in (
+        ("days_in_edge_risk", "DAYS_IN_EDGE_RISK", DAYS_TO_STAY_IN_EDGE),
+        ("days_in_beta_risk", "DAYS_IN_BETA_RISK", DAYS_TO_STAY_IN_BETA),
+        ("days_in_candidate_risk", "DAYS_IN_CANDIDATE_RISK", DAYS_TO_STAY_IN_CANDIDATE),
+    ):
+        if getattr(args, attr, None) is None:
+            env_val = os.getenv(env_name)
+            setattr(args, attr, int(env_val) if env_val else default)
+
+    if not getattr(args, "ignore_arches", None):
+        if env_arches := os.getenv("IGNORE_ARCHES"):
+            args.ignore_arches = env_arches.split()
+
+    if getattr(args, "ignore_tracks", None) is None:
+        if env_tracks := os.getenv("IGNORE_TRACKS"):
+            args.ignore_tracks = [_parse_ignore_track(t) for t in env_tracks.split() if t]
+        elif os.getenv("GITHUB_EVENT_NAME") == "schedule":
+            args.ignore_tracks = [_parse_ignore_track(t) for t in AUTO_PROMOTION_IGNORE_TRACKS]
+        else:
+            args.ignore_tracks = []
+
+    return args
+
+
 def create_proposal(args):
+    args = resolve_propose_inputs(args)
     channel_map = _create_channel_map()
     proposals = []
+    stale_skips: dict[str, list[str]] = defaultdict(list)
 
     for arch, channels in channel_map.items():
-        proposals.extend(_create_arch_proposals(arch, channels, args))
+        proposals.extend(_create_arch_proposals(arch, channels, args, stale_skips=stale_skips))
+
+    if stale_skips:
+        filtered = []
+        for p in proposals:
+            chan = p.get("snap-channel") or f"{p.get('track')}/{p.get('next-risk')}"
+            if chan in stale_skips:
+                skipped = ", ".join(sorted(set(stale_skips[chan])))
+                LOG.warning(
+                    "Dropping %s proposal for arch %s because %s was skipped "
+                    "(stale edge or pending/failed build)",
+                    chan,
+                    p.get("arch"),
+                    skipped,
+                )
+            else:
+                filtered.append(p)
+        proposals = filtered
+
+    ignored_arches = set(getattr(args, "ignore_arches", []))
+    if ignored_arches:
+        logged_channels = set()
+        for p in proposals:
+            chan = p.get("snap-channel") or f"{p.get('track')}/{p.get('next-risk')}"
+            if chan not in logged_channels:
+                for ign_arch in sorted(ignored_arches):
+                    if ign_arch in channel_map and any(
+                        name.startswith(f"{p.get('track')}/") for name in channel_map[ign_arch]
+                    ):
+                        LOG.info(
+                            "Allowing promotion for %s without %s as it is in --ignore-arches",
+                            chan,
+                            ign_arch,
+                        )
+                logged_channels.add(chan)
 
     if args.gh_action:
         core.set_output("proposals", json.dumps(proposals))
     return proposals
 
 
-def _get_series(next_risk: str) -> list[str]:
-    """Get the series for the proposal based on the next risk level.
-
-    Args:
-        next_risk: The next risk level to promote to.
-
-    Returns:
-        A list of series to include in the proposal.
-
-    """
-    if next_risk == "beta":
-        return SERIES
-    return SERIES[-1:]
-
-
-def _create_arch_proposals(arch, channels: dict[str, Channel], args):
+def _create_arch_proposals(
+    arch, channels: dict[str, Channel], args, stale_skips: Optional[dict[str, list[str]]] = None
+):
     proposals = []
     ignored_tracks = IGNORE_TRACKS + getattr(args, "ignore_tracks", [])
     ignored_arches = getattr(args, "ignore_arches", [])
@@ -293,6 +353,23 @@ def _create_arch_proposals(arch, channels: dict[str, Channel], args):
             )
             continue
 
+        if risk == "edge":
+            if recipe := lp.recipe_for_track(util.SNAP_NAME, track):
+                retried = lp.retry_failed_builds(recipe, arch=arch, dry_run=args.dry_run)
+                if retried or lp.edge_is_stale(recipe, arch=arch, edge_revision=revision):
+                    chan_log.info(
+                        "Skipping promotion of stale edge rev=%-5s arch=%s "
+                        "(recipe git_ref not contained in edge or latest build failed/pending)",
+                        revision,
+                        arch,
+                    )
+                    if stale_skips is not None:
+                        stale_skips[f"{track}/{next_risk}"].append(arch)
+                        if not bool(channels.get(f"{track}/stable", EMPTY_CHANNEL).revision):
+                            stale_skips[f"{track}/candidate"].append(arch)
+                            stale_skips[f"{track}/stable"].append(arch)
+                    continue
+
         now = datetime.datetime.now(datetime.timezone.utc)
 
         if released_at := channel_info.channel.released_at:
@@ -332,8 +409,9 @@ def _create_arch_proposals(arch, channels: dict[str, Channel], args):
             proposal["next-risk"] = next_risk
             proposal["snap-channel"] = final_channel
             proposal["name"] = f"{util.SNAP_NAME}-{track}/{next_risk}-{arch}"
-            proposal["runner-labels"] = gh.arch_to_gh_labels(arch, self_hosted=True)
-            proposal["lxd-images"] = [f"ubuntu:{series}" for series in _get_series(next_risk)]
+            profile = promotion_matrix.profile_for_track(track)
+            proposal["runner-labels"] = [profile.runner_for(arch)]
+            proposal["lxd-images"] = [f"ubuntu:{s}" for s in profile.lxd_series[next_risk]]
             return proposal
 
         # Whenever there's a new stable upstream release, we'll skip purgatory
@@ -395,6 +473,82 @@ def release_revision(args):
     )
 
 
+def install_snapcraft(args=None):
+    """Install snapcraft classic with retries and abort recovery."""
+    dry_run = getattr(args, "dry_run", False) if args else False
+    if dry_run:
+        LOG.info("Skipping snapcraft installation (dry-run)")
+        return
+    sudo_bin = shutil.which("sudo") or "/usr/bin/sudo"
+    snap_bin = shutil.which("snap") or "/usr/bin/snap"
+    retrier = Retrying(
+        stop=stop_after_attempt(3),
+        wait=wait_fixed(10),
+        reraise=True,
+    )
+    for attempt in retrier:
+        with attempt:
+            LOG.info(
+                "Attempt %d of 3: installing snapcraft...",
+                attempt.retry_state.attempt_number,
+            )
+            try:
+                subprocess.run(  # nosec B607
+                    [sudo_bin, snap_bin, "install", "snapcraft", "--classic"],
+                    timeout=300,
+                    check=True,
+                )
+                LOG.info("Snapcraft installed successfully.")
+                return
+            except (subprocess.SubprocessError, OSError) as e:
+                LOG.warning("Snapcraft install failed (%s); aborting pending install...", e)
+                with contextlib.suppress(subprocess.SubprocessError, OSError):
+                    subprocess.run(  # nosec B607
+                        [sudo_bin, snap_bin, "abort", "--last=install"], timeout=30, check=False
+                    )
+                raise
+
+
+def download_snap(args):
+    """Download snap revision with retries."""
+    revision = str(args.revision)
+    snap_name = getattr(args, "snap_name", util.SNAP_NAME)
+    snap_bin = shutil.which("snap") or "/usr/bin/snap"
+    retrier = Retrying(
+        stop=stop_after_attempt(3),
+        wait=wait_fixed(10),
+        reraise=True,
+    )
+    for attempt in retrier:
+        with attempt:
+            LOG.info(
+                "Attempt %d of 3: downloading snap revision %s...",
+                attempt.retry_state.attempt_number,
+                revision,
+            )
+            try:
+                subprocess.run(  # nosec B607
+                    [
+                        snap_bin,
+                        "download",
+                        snap_name,
+                        f"--revision={revision}",
+                        "--basename",
+                        snap_name,
+                    ],
+                    timeout=600,
+                    check=True,
+                )
+                LOG.info("Snap revision %s downloaded successfully.", revision)
+                return
+            except (subprocess.SubprocessError, OSError) as e:
+                LOG.warning("Snap download failed (%s); cleaning up...", e)
+                for f in (Path(f"{snap_name}.snap"), Path(f"{snap_name}.assert")):
+                    if f.exists():
+                        f.unlink(missing_ok=True)
+                raise
+
+
 def run_e2e_test(args):
     """Run e2e tests (no retry)."""
     execute_e2e_test(args)
@@ -413,7 +567,27 @@ def retry_upgrade_test(args):
     retrier(execute_upgrade_test, args)
 
 
-def _run_tox_tests(args, tox: list[str], test_path: Path):
+def _snap_commit(snap_path: Optional[str]) -> Optional[str]:
+    """Read the k8s-snap git commit SHA from bom.json inside a snap file."""
+    unsquashfs = shutil.which("unsquashfs")
+    if not snap_path or not Path(snap_path).is_file() or not unsquashfs:
+        return None
+    try:
+        raw = subprocess.check_output(
+            [unsquashfs, "-n", "-cat", snap_path, "bom.json"],
+            stderr=subprocess.DEVNULL,
+        )
+        revision = json.loads(raw)["k8s"]["revision"]
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError) as e:
+        LOG.warning("Could not read git revision from %s: %s", snap_path, e)
+        return None
+    if not isinstance(revision, str) or not repo.is_commit_sha(revision):
+        LOG.warning("Invalid git revision %r in %s bom.json", revision, snap_path)
+        return None
+    return revision
+
+
+def _run_tox_tests(args, tox: list[str], test_path: Path, ref: Optional[str] = None):
     """Run tox tests with the given command and test path."""
     try:
         # Probe for tox by attempting to run it; FileNotFoundError means it's not installed.
@@ -427,16 +601,33 @@ def _run_tox_tests(args, tox: list[str], test_path: Path):
         LOG.info("`tox` not found in PATH, skipping integration tests")
         raise
 
-    with repo.clone(util.SNAP_REPO, args.branch) as dir:
+    with contextlib.ExitStack() as stack:
+        target_ref = ref or args.branch
+        if ref:
+            try:
+                dir = stack.enter_context(repo.clone(util.SNAP_REPO, ref))
+            except subprocess.CalledProcessError as e:
+                LOG.warning(
+                    "Failed to clone %s at commit %s (%s); falling back to %s",
+                    util.SNAP_REPO,
+                    ref,
+                    e,
+                    args.branch,
+                )
+                target_ref = args.branch
+                dir = stack.enter_context(repo.clone(util.SNAP_REPO, target_ref))
+        else:
+            dir = stack.enter_context(repo.clone(util.SNAP_REPO, target_ref))
+
         if repo.ls_tree(dir, test_path):
-            LOG.info("Running integration tests for %s", args.branch)
+            LOG.info("Running integration tests for %s", target_ref)
             try:
                 subprocess.run(tox, cwd=dir / "tests/integration", check=True)
             except subprocess.CalledProcessError as e:
                 raise ProposalTestError(f"Integration tests failed: {e}") from e
             return
         else:
-            LOG.error("No integration tests found for %s, failing", args.branch)
+            LOG.error("No integration tests found for %s, failing", target_ref)
             raise ProposalTestError("No integration tests found")
 
 
@@ -455,20 +646,32 @@ def execute_e2e_test(args):
 
     tox = shlex.split(f"tox -e integration -- --tags {tag}")
     test_path = Path("tests/integration/tests/")
-    _run_tox_tests(args, tox, test_path)
+    commit = _snap_commit(os.getenv("TEST_SNAP"))
+    _run_tox_tests(args, tox, test_path, ref=commit)
 
 
 def execute_upgrade_test(args):
     """Execute version upgrade tests."""
+    os.environ.setdefault("TEST_VERSION_UPGRADE_MIN_RELEASE", "1.31")
+    os.environ.setdefault("TEST_DEFAULT_WAIT_RETRIES", "200")
+    os.environ.setdefault("TEST_DEFAULT_WAIT_DELAY_S", "10")
+    if getattr(args, "channels", None):
+        os.environ["TEST_VERSION_UPGRADE_CHANNELS"] = args.channels
     tox = shlex.split("tox -e integration -- -k test_version_upgrades")
     test_path = Path("tests/integration/tests/test_version_upgrades.py")
     _run_tox_tests(args, tox, test_path)
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     arg_parser = argparse.ArgumentParser(Path(__file__).name, usage=USAGE, description=DESCRIPTION)
     subparsers = arg_parser.add_subparsers(required=True)
     propose_args = subparsers.add_parser("propose", help="Propose revisions for promotion")
+    propose_args.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Do not trigger Launchpad retries when proposing promotions",
+    )
     propose_args.add_argument(
         "--gh-action",
         action="store_true",
@@ -477,20 +680,23 @@ def main():
     propose_args.add_argument(
         "--days-in-edge-risk",
         type=int,
-        help="The number of days a revision stays in edge risk",
-        default=DAYS_TO_STAY_IN_EDGE,
+        help=f"The number of days a revision stays in edge risk (default {DAYS_TO_STAY_IN_EDGE})",
+        default=None,
     )
     propose_args.add_argument(
         "--days-in-beta-risk",
         type=int,
-        help="The number of days a revision stays in beta risk",
-        default=DAYS_TO_STAY_IN_BETA,
+        help=f"The number of days a revision stays in beta risk (default {DAYS_TO_STAY_IN_BETA})",
+        default=None,
     )
     propose_args.add_argument(
         "--days-in-candidate-risk",
         type=int,
-        help="The number of days a revision stays in candidate risk",
-        default=DAYS_TO_STAY_IN_CANDIDATE,
+        help=(
+            "The number of days a revision stays in candidate risk "
+            f"(default {DAYS_TO_STAY_IN_CANDIDATE})"
+        ),
+        default=None,
     )
     propose_args.add_argument(
         "--ignore-tracks",
@@ -502,7 +708,8 @@ def main():
             "that risk level instead of freezing it entirely, e.g. "
             r"'1\.36-classic:candidate' holds a track at candidate, never promoting to stable."
         ),
-        default=[],
+        # None means "not given", so resolve_propose_inputs can apply env/schedule defaults.
+        default=None,
     )
     propose_args.add_argument(
         "--ignore-arches",
@@ -533,6 +740,10 @@ def main():
         help="Maximum number of attempts for retrying failed tests",
         default=3,
     )
+
+    test_upgrade_args.add_argument(
+        "--channels", required=False, help="Space-separated list of upgrade channels"
+    )
     test_upgrade_args.set_defaults(func=retry_upgrade_test)
 
     promote_args = subparsers.add_parser("promote", help="Promote the proposed revisions")
@@ -550,7 +761,24 @@ def main():
     )
     promote_args.set_defaults(func=release_revision)
 
-    args = util.setup_arguments(arg_parser)
+    install_snapcraft_args = subparsers.add_parser(
+        "install-snapcraft", help="Install snapcraft classic with retries"
+    )
+    install_snapcraft_args.set_defaults(func=install_snapcraft)
+
+    download_snap_args = subparsers.add_parser(
+        "download-snap", help="Download a snap revision with retries"
+    )
+    download_snap_args.add_argument("--revision", required=True, help="Snap revision to download")
+    download_snap_args.add_argument(
+        "--snap-name", default=util.SNAP_NAME, dest="snap_name", help="Name of the snap"
+    )
+    download_snap_args.set_defaults(func=download_snap)
+    return arg_parser
+
+
+def main():
+    args = util.setup_arguments(build_parser())
     args.func(args)
 
 
