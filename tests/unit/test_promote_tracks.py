@@ -277,23 +277,6 @@ def test_ignore_tracks_ceiling_does_not_block_lower_risks():
 
 
 @PATCH_PROFILES
-def test_ignore_tracks_ceiling_holds_new_stable_bootstrap():
-    # A track held at candidate must not take the "new stable upstream release"
-    # fast path either: it must still be promoted one purgatory-gated step at a
-    # time (edge->beta here), never batched straight through to stable.
-    with (
-        _make_channel_map(MOCK_TRACK, "edge"),
-        _mock_k8s_versions("v1.31.0"),
-    ):
-        args.ignore_tracks = [promote_tracks._parse_ignore_track(r"1\.\d+-tracky:candidate")]
-        proposals = promote_tracks.create_proposal(args)
-    exp_upgrade_channels = [[f"{MOCK_TRACK}/edge"]]
-    assert proposals == _expected_proposals(
-        MOCK_TRACK, "beta", "edge", 2, upgrade_channels=exp_upgrade_channels
-    )
-
-
-@PATCH_PROFILES
 def test_edge_skipped_and_retried_when_recipe_ahead_with_failed_build():
     failed_build = mock.Mock(
         arch_tag="amd64",
@@ -403,26 +386,74 @@ def test_main_propose_dry_run_flag_positions(argv, monkeypatch: pytest.MonkeyPat
     assert captured == [True]
 
 
+@pytest.mark.parametrize(
+    "risk, expected_next_risk",
+    [
+        ("edge", "beta"),
+        ("beta", "candidate"),
+        ("candidate", None),
+    ],
+)
 @PATCH_PROFILES
-def test_new_stable():
-    # In this scenario, the channel version matches the latest stable.
-    with _make_channel_map(MOCK_TRACK, "edge"), _mock_k8s_versions("v1.31.0"):
+def test_unreleased_track_holds_at_candidate_by_default(risk, expected_next_risk):
+    with (
+        freeze_time("2000-01-02"),
+        _make_channel_map(MOCK_TRACK, risk),
+        _mock_k8s_versions("v1.31.0"),
+    ):
         proposals = promote_tracks.create_proposal(args)
 
-    # New stable release, we expect it to be promoted to all risk levels.
-    exp_upgrade_channels = [[f"{MOCK_TRACK}/edge"]]
-    exp_proposals = [
-        _expected_proposals(MOCK_TRACK, "beta", "edge", 2, upgrade_channels=exp_upgrade_channels)[
-            0
-        ],
-        _expected_proposals(
-            MOCK_TRACK, "candidate", "edge", 2, upgrade_channels=exp_upgrade_channels
-        )[0],
-        _expected_proposals(
-            MOCK_TRACK, "stable", "edge", 2, upgrade_channels=exp_upgrade_channels
-        )[0],
-    ]
-    assert proposals == exp_proposals
+    if expected_next_risk is None:
+        assert proposals == []
+    else:
+        exp_upgrade_channels = [[f"{MOCK_TRACK}/{risk}"]]
+        assert proposals == _expected_proposals(
+            MOCK_TRACK, expected_next_risk, risk, 2, upgrade_channels=exp_upgrade_channels
+        )
+
+
+@PATCH_PROFILES
+def test_unreleased_track_promotes_to_stable_with_override():
+    args.promote_unreleased = True
+    with (
+        freeze_time("2000-01-02"),
+        _make_channel_map(MOCK_TRACK, "candidate"),
+        _mock_k8s_versions("v1.31.0"),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    exp_upgrade_channels = [[f"{MOCK_TRACK}/candidate"]]
+    assert proposals == _expected_proposals(
+        MOCK_TRACK, "stable", "candidate", 2, upgrade_channels=exp_upgrade_channels
+    )
+
+
+@PATCH_PROFILES
+def test_unreleased_prerelease_blocked_even_with_override():
+    args.promote_unreleased = True
+    with (
+        freeze_time("2000-01-02"),
+        _make_channel_map(MOCK_TRACK, "candidate") as snap_info,
+        _mock_k8s_versions(),
+    ):
+        snap_info["channel-map"][0]["version"] = "v1.38.0-rc.1"
+        proposals = promote_tracks.create_proposal(args)
+
+    assert proposals == []
+
+
+@PATCH_PROFILES
+def test_explicit_ceiling_still_holds_when_override_set():
+    args.promote_unreleased = True
+    args.ignore_tracks = [promote_tracks._parse_ignore_track(r"1\.\d+-tracky:candidate")]
+    with (
+        freeze_time("2000-01-02"),
+        _make_channel_map(MOCK_TRACK, "candidate"),
+        _mock_k8s_versions(),
+    ):
+        proposals = promote_tracks.create_proposal(args)
+
+    assert proposals == []
 
 
 def _make_squashfs_snap(tmp_path: Path, bom: dict | None = None) -> Path:
@@ -583,12 +614,14 @@ def test_execute_e2e_test_does_not_rerun_on_branch_when_tox_fails(
 def test_scheduled_auto_promotion_defaults(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.delenv("IGNORE_TRACKS", raising=False)
+    monkeypatch.delenv("PROMOTE_UNRELEASED", raising=False)
     snap_info = {
         "channel-map": [
             _create_channel("1.36-classic", "candidate", 2),
             _create_channel("1.36-classic", "stable", 1),
             _create_channel("1.37-classic", "candidate", 4),
             _create_channel("1.37-classic", "stable", 3),
+            _create_channel("1.38-classic", "candidate", 8),
             _create_channel("1.36", "edge", 6),
             _create_channel("1.36", "stable", 5),
         ]
@@ -601,7 +634,10 @@ def test_scheduled_auto_promotion_defaults(monkeypatch: pytest.MonkeyPatch):
     ):
         proposals = promote_tracks.create_proposal(parsed)
 
-    assert [p["snap-channel"] for p in proposals] == ["1.36-classic/stable"]
+    assert sorted(p["snap-channel"] for p in proposals) == [
+        "1.36-classic/stable",
+        "1.37-classic/stable",
+    ]
 
 
 def test_resolve_propose_inputs(monkeypatch: pytest.MonkeyPatch):
@@ -635,6 +671,34 @@ def test_resolve_propose_inputs(monkeypatch: pytest.MonkeyPatch):
     resolved3 = promote_tracks.resolve_propose_inputs(explicit)
     assert resolved3.days_in_beta_risk == 1
     assert resolved3.days_in_edge_risk == 5
+
+
+@pytest.mark.parametrize(
+    "env_val, cli, expected",
+    [
+        (None, [], False),
+        ("", [], False),
+        ("false", [], False),
+        ("False", [], False),
+        ("true", [], True),
+        ("True", [], True),
+        ("false", ["--promote-unreleased"], True),
+        ("true", ["--no-promote-unreleased"], False),
+    ],
+)
+def test_resolve_propose_inputs_promote_unreleased(monkeypatch, env_val, cli, expected):
+    monkeypatch.delenv("PROMOTE_UNRELEASED", raising=False)
+    if env_val is not None:
+        monkeypatch.setenv("PROMOTE_UNRELEASED", env_val)
+    parsed = promote_tracks.build_parser().parse_args(["propose", *cli])
+    resolved = promote_tracks.resolve_propose_inputs(parsed)
+    assert resolved.promote_unreleased is expected
+
+
+def test_resolve_propose_inputs_rejects_invalid_promote_unreleased(monkeypatch):
+    monkeypatch.setenv("PROMOTE_UNRELEASED", "maybe")
+    with pytest.raises(ValueError, match="PROMOTE_UNRELEASED"):
+        promote_tracks.resolve_propose_inputs(argparse.Namespace())
 
 
 @pytest.mark.parametrize(
