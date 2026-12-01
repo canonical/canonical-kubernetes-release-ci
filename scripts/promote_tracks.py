@@ -54,7 +54,6 @@ AUTO_PROMOTION_IGNORE_TRACKS = [
     r"^1\.\d{2}-moonray$",
     r"^1\.30(-.*)?$",
     r"^1\.31(-.*)?$",
-    r"1\.36-classic:candidate",
     r"1\.37-classic:candidate",
 ]
 # The snap risk levels, used to find the next risk level for a revision.
