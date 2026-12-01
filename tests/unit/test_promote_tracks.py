@@ -579,10 +579,29 @@ def test_execute_e2e_test_does_not_rerun_on_branch_when_tox_fails(
     assert tox_invocations == 1
 
 
-def test_auto_promotion_ignore_tracks_constant():
-    assert r"1\.36-classic:candidate" in promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS
-    assert r"1\.37-classic:candidate" in promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS
-    assert r"^1\.\d{2}$" in promote_tracks.AUTO_PROMOTION_IGNORE_TRACKS
+@PATCH_PROFILES
+def test_scheduled_auto_promotion_defaults(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.delenv("IGNORE_TRACKS", raising=False)
+    snap_info = {
+        "channel-map": [
+            _create_channel("1.36-classic", "candidate", 2),
+            _create_channel("1.36-classic", "stable", 1),
+            _create_channel("1.37-classic", "candidate", 4),
+            _create_channel("1.37-classic", "stable", 3),
+            _create_channel("1.36", "edge", 6),
+            _create_channel("1.36", "stable", 5),
+        ]
+    }
+    parsed = promote_tracks.build_parser().parse_args(["propose"])
+    with (
+        freeze_time("2000-01-02"),
+        mock.patch("promote_tracks.snapstore.info", return_value=snap_info),
+        _mock_k8s_versions(),
+    ):
+        proposals = promote_tracks.create_proposal(parsed)
+
+    assert [p["snap-channel"] for p in proposals] == ["1.36-classic/stable"]
 
 
 def test_resolve_propose_inputs(monkeypatch: pytest.MonkeyPatch):
