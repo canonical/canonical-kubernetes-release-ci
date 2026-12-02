@@ -17,7 +17,7 @@ import tempfile
 from collections import defaultdict
 from functools import cached_property
 from pathlib import Path
-from typing import Optional
+from typing import Collection, Optional
 
 import util.k8s as k8s
 import util.lp as lp
@@ -36,8 +36,9 @@ Expects snapcraft to be logged in with sufficient permissions, if not dry-runnin
 The script only targets releases. The 'latest' track is ignored.
 Each revision is promoted after being at a risk level for a certain amount of days.
 The script will only promote a revision to stable if there is already another revision
-   for this track at stable.
-The first stable release for each track requires blessing from SolQA and is promoted manually.
+   for this track at stable, unless --promote-unreleased is set.
+The first stable release for each track requires blessing from SolQA and is promoted manually
+   or via --promote-unreleased.
 --ignore-tracks entries are `PATTERN` (frozen: never promoted at any risk level) or
    `PATTERN:CEILING` (capped: promoted normally up through CEILING, never past it),
    where CEILING is one of edge, beta, or candidate.
@@ -55,8 +56,6 @@ AUTO_PROMOTION_IGNORE_TRACKS = [
     r"^1\.\d{2}-moonray$",
     r"^1\.30(-.*)?$",
     r"^1\.31(-.*)?$",
-    r"1\.36-classic:candidate",
-    r"1\.37-classic:candidate",
 ]
 # The snap risk levels, used to find the next risk level for a revision.
 RISK_LEVELS = ["edge", "beta", "candidate", "stable"]
@@ -217,23 +216,15 @@ def _create_channel_map():
 
 def resolve_propose_inputs(args) -> argparse.Namespace:
     """Resolve propose parameters from CLI arguments and environment variables."""
-    days_edge = getattr(args, "days_in_edge_risk", None)
-    if days_edge is None or days_edge == DAYS_TO_STAY_IN_EDGE:
-        if env_val := os.getenv("DAYS_IN_EDGE_RISK"):
-            with contextlib.suppress(ValueError):
-                args.days_in_edge_risk = int(env_val)
-
-    days_beta = getattr(args, "days_in_beta_risk", None)
-    if days_beta is None or days_beta == DAYS_TO_STAY_IN_BETA:
-        if env_val := os.getenv("DAYS_IN_BETA_RISK"):
-            with contextlib.suppress(ValueError):
-                args.days_in_beta_risk = int(env_val)
-
-    days_cand = getattr(args, "days_in_candidate_risk", None)
-    if days_cand is None or days_cand == DAYS_TO_STAY_IN_CANDIDATE:
-        if env_val := os.getenv("DAYS_IN_CANDIDATE_RISK"):
-            with contextlib.suppress(ValueError):
-                args.days_in_candidate_risk = int(env_val)
+    # Precedence: explicit CLI value, then workflow input from the environment, then default.
+    for attr, env_name, default in (
+        ("days_in_edge_risk", "DAYS_IN_EDGE_RISK", DAYS_TO_STAY_IN_EDGE),
+        ("days_in_beta_risk", "DAYS_IN_BETA_RISK", DAYS_TO_STAY_IN_BETA),
+        ("days_in_candidate_risk", "DAYS_IN_CANDIDATE_RISK", DAYS_TO_STAY_IN_CANDIDATE),
+    ):
+        if getattr(args, attr, None) is None:
+            env_val = os.getenv(env_name)
+            setattr(args, attr, int(env_val) if env_val else default)
 
     if not getattr(args, "ignore_arches", None):
         if env_arches := os.getenv("IGNORE_ARCHES"):
@@ -247,6 +238,17 @@ def resolve_propose_inputs(args) -> argparse.Namespace:
         else:
             args.ignore_tracks = []
 
+    if getattr(args, "promote_unreleased", None) is None:
+        raw_unreleased = os.getenv("PROMOTE_UNRELEASED")
+        env_unreleased = (raw_unreleased or "").strip().lower()
+        if env_unreleased in ("1", "true", "yes"):
+            args.promote_unreleased = True
+        elif env_unreleased in ("", "0", "false", "no"):
+            args.promote_unreleased = False
+        else:
+            raise ValueError(
+                f"Invalid PROMOTE_UNRELEASED value {raw_unreleased!r}; expected true or false"
+            )
     return args
 
 
@@ -258,6 +260,7 @@ def create_proposal(args):
 
     for arch, channels in channel_map.items():
         proposals.extend(_create_arch_proposals(arch, channels, args, stale_skips=stale_skips))
+    proposals = _newest_per_target(proposals)
 
     if stale_skips:
         filtered = []
@@ -298,12 +301,33 @@ def create_proposal(args):
     return proposals
 
 
+def _newest_per_target(proposals: list[dict]) -> list[dict]:
+    """Keep only the newest proposal per target channel and arch.
+
+    The new-stable fast path and an aged lower risk can both target the same channel.
+    Both would share a proposal name, and so a test job and a result artifact.
+    """
+    newest: dict[tuple, dict] = {}
+    for p in proposals:
+        key = (p["snap-channel"], p["arch"])
+        kept = newest.get(key)
+        if kept is None or int(p["revision"]) > int(kept["revision"]):
+            newest[key] = p
+    for p in proposals:
+        if p is not newest[(p["snap-channel"], p["arch"])]:
+            LOG.info(
+                "Dropping duplicate %s r%s for %s", p["arch"], p["revision"], p["snap-channel"]
+            )
+    return list(newest.values())
+
+
 def _create_arch_proposals(
     arch, channels: dict[str, Channel], args, stale_skips: Optional[dict[str, list[str]]] = None
 ):
     proposals = []
     ignored_tracks = IGNORE_TRACKS + getattr(args, "ignore_tracks", [])
     ignored_arches = getattr(args, "ignore_arches", [])
+    promote_unreleased = bool(getattr(args, "promote_unreleased", False))
     days_to_stay_in_risk = {
         "edge": args.days_in_edge_risk,
         "beta": args.days_in_beta_risk,
@@ -329,7 +353,6 @@ def _create_arch_proposals(
         ]
         return min(matches, default=(unrestricted, None))
 
-    latest_upstream_stable = k8s.get_latest_stable()
     for channel_info in sorted(channels.values(), key=sorter, reverse=True):
         track = channel_info.channel.track
         risk = channel_info.risk
@@ -354,7 +377,6 @@ def _create_arch_proposals(
             chan_log.debug("Skipping ignored architecture")
             continue
 
-        held = max_risk_index < unrestricted
         if RISK_LEVELS.index(next_risk) > max_risk_index:
             chan_log.info(
                 f"Skipping promotion of track '{track}' past {RISK_LEVELS[max_risk_index]} "
@@ -374,9 +396,6 @@ def _create_arch_proposals(
                     )
                     if stale_skips is not None:
                         stale_skips[f"{track}/{next_risk}"].append(arch)
-                        if not bool(channels.get(f"{track}/stable", EMPTY_CHANNEL).revision):
-                            stale_skips[f"{track}/candidate"].append(arch)
-                            stale_skips[f"{track}/stable"].append(arch)
                     continue
 
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -414,6 +433,7 @@ def _create_arch_proposals(
             proposal["branch"] = lp.branch_from_track(util.SNAP_NAME, track)
             proposal["upgrade-channels"] = _build_upgrade_channels(channel_info, channels)
             proposal["revision"] = revision
+            proposal["version"] = channel_info.version
             proposal["track"] = track
             proposal["next-risk"] = next_risk
             proposal["snap-channel"] = final_channel
@@ -423,38 +443,18 @@ def _create_arch_proposals(
             proposal["lxd-images"] = [f"ubuntu:{s}" for s in profile.lxd_series[next_risk]]
             return proposal
 
-        # Whenever there's a new stable upstream release, we'll skip purgatory
-        # and promote it to all risk levels, including stable.
-        # We'll only do this for the latest upstream release
-        # and channels that do not have a stable release yet.
-        # A track capped below stable never takes this fast path: since it
-        # never reaches stable, revision_in_stable would stay False forever,
-        # and this branch would otherwise re-fire on every new patch, skipping
-        # the beta/candidate purgatory soak entirely.
         if not revision_in_stable:
             k8s_version = channel_info.version
-
-            if new_patch_in_edge and k8s_version == latest_upstream_stable and not held:
-                chan_log.info(
-                    f"{track}/edge contains a stable upstream release: {k8s_version}, "
-                    "we'll skip purgatory and promote it to all risk levels "
-                    "(including stable)."
-                )
-                for proposed_risk in ("beta", "candidate", "stable"):
-                    chan_log.info(
-                        "Promotes rev=%-5s arch=%s to %s",
-                        revision,
-                        arch,
-                        proposed_risk,
-                    )
-                    proposal = _get_proposal(next_risk=proposed_risk)
-                    proposals.append(proposal)
-                continue
-
-            if not k8s.is_stable_release(k8s_version):
+            if not k8s_version or not k8s.is_stable_release(k8s_version):
                 chan_log.info(
                     f"{track}/{risk} contains pre-release: {k8s_version}, "
                     "automatic promotion disabled."
+                )
+                continue
+            if next_risk == "stable" and not promote_unreleased:
+                chan_log.info(
+                    f"Skipping promotion of '{track}' to stable "
+                    "(no existing stable revision; pass --promote-unreleased to override)"
                 )
                 continue
         if purgatory_complete or new_patch_in_edge:
@@ -512,9 +512,15 @@ def load_test_results(results_dir: Optional[str | Path]) -> dict[str, dict]:
 
 
 def evaluate_channel_promotions(
-    proposals: list[dict], test_results: dict[str, dict]
+    proposals: list[dict],
+    test_results: dict[str, dict],
+    override_channels: Collection[str] = frozenset(),
 ) -> tuple[list[dict], dict[str, list[str]]]:
-    """Evaluate proposals all-or-nothing per target channel."""
+    """Evaluate proposals all-or-nothing per target channel.
+
+    A channel in `override_channels` is approved regardless of its test results, for a
+    confirmed false negative. It still goes through the atomic, per-arch release below.
+    """
     channel_groups: dict[str, list[dict]] = defaultdict(list)
     for p in proposals:
         channel = p.get("snap-channel") or f"{p.get('track')}/{p.get('next-risk')}"
@@ -546,7 +552,14 @@ def evaluate_channel_promotions(
                     f"{p_arch} (r{p_rev}): tests failed (e2e: {e2e}, upgrade: {upgrade})"
                 )
 
-        if all_passed:
+        if channel in override_channels:
+            approved_proposals.extend(group)
+            LOG.warning(
+                "Overriding test gate for %s: %s",
+                channel,
+                "; ".join(failure_reasons) if failure_reasons else "no failures found",
+            )
+        elif all_passed:
             approved_proposals.extend(group)
             arches = ", ".join(f"{p.get('arch')} (r{p.get('revision')})" for p in group)
             LOG.info("Approved promotion to %s (%d proposal(s)): %s", channel, len(group), arches)
@@ -569,6 +582,46 @@ def _proposal_channel(p: dict) -> str:
     return p.get("snap-channel") or f"{p.get('track')}/{p.get('next-risk')}"
 
 
+def _split_reasons(
+    channel: str,
+    group: list[dict],
+    channel_map: dict[str, dict[str, Channel]],
+    ignored_arches: set[str],
+) -> list[str]:
+    """Describe why releasing `group` would leave `channel` split across versions."""
+    reasons = []
+    arches = [str(p.get("arch")) for p in group]
+    if duplicates := sorted({a for a in arches if arches.count(a) > 1}):
+        reasons.append(f"several proposals for {', '.join(duplicates)}")
+    versions = {p.get("version") for p in group}
+    if len(versions) > 1:
+        reasons.append(
+            f"proposals carry different versions ({', '.join(sorted(map(str, versions)))})"
+        )
+        return reasons
+    (version,) = versions
+    for p in group:
+        arch = p.get("arch", "unknown")
+        current = channel_map.get(arch, {}).get(channel)
+        if current and current.revision and int(p["revision"]) <= int(current.revision):
+            reasons.append(
+                f"{arch}: proposed r{p['revision']} is not newer than the live r{current.revision} "
+                f"in {channel} (stale proposal, likely superseded by another run)"
+            )
+    if reasons:
+        return reasons
+    for arch, channels in sorted(channel_map.items()):
+        current = channels.get(channel)
+        if arch in arches or arch in ignored_arches or not current or not current.revision:
+            continue
+        if current.version != version:
+            reasons.append(
+                f"{arch} (r{current.revision}, {current.version}): no approved proposal, "
+                f"would stay behind {version}"
+            )
+    return reasons
+
+
 def release_channel_group(
     channel: str,
     group: list[dict],
@@ -580,13 +633,16 @@ def release_channel_group(
     `previous` maps each arch to the revision it had in `channel` before this run.
     Returns None on success, otherwise a description of the failure and rollback.
     """
-    # A failed call may still have been applied by the Store, so roll back every attempted arch.
+    # Release arches without a previous revision last: they can't be rolled back, so failing
+    # on an earlier arch leaves them untouched. A failed call may still have been applied by
+    # the Store, so every attempted arch is rolled back.
+    ordered = sorted(group, key=lambda p: previous.get(p.get("arch", "unknown")) is None)
     attempted: list[dict] = []
-    for p in group:
+    for p in ordered:
         attempted.append(p)
         try:
             release_snap(p["revision"], channel, dry_run=dry_run)
-        except subprocess.SubprocessError as e:
+        except (subprocess.SubprocessError, OSError) as e:
             failed = f"{p.get('arch')} (r{p['revision']}): {e}"
             break
     else:
@@ -604,7 +660,7 @@ def release_channel_group(
         try:
             release_snap(prev, channel, dry_run=dry_run)
             outcomes.append(f"{arch}: rolled back to r{prev}")
-        except subprocess.SubprocessError as e:
+        except (subprocess.SubprocessError, OSError) as e:
             outcomes.append(
                 f"{arch}: rollback to r{prev} failed ({e}), may remain at r{p['revision']}"
             )
@@ -617,31 +673,67 @@ def promote_evaluated_proposals(
 ) -> list[dict]:
     """Evaluate channel groups and promote all approved proposals.
 
-    Raises ChannelReleaseError if any approved channel could not be fully released.
+    A channel is only released when every proposal is newer than the live revision and no
+    other published arch would be left on a different version. If more than one arch has no
+    previous revision in the channel, only one is released this run. A channel named in the
+    OVERRIDE_TESTS environment variable is released regardless of its test results. Returns the
+    released proposals. Raises ChannelReleaseError if any approved channel could not be fully
+    released.
     """
     test_results = load_test_results(results_dir)
-    approved, blocked = evaluate_channel_promotions(proposals, test_results)
+    override_channels = set(os.getenv("OVERRIDE_TESTS", "").split())
+    approved, blocked = evaluate_channel_promotions(proposals, test_results, override_channels)
 
     groups: dict[str, list[dict]] = defaultdict(list)
     for p in approved:
         groups[_proposal_channel(p)].append(p)
 
-    channel_map = _create_channel_map() if groups and not dry_run else {}
+    channel_map = _create_channel_map() if groups else {}
+    ignored_arches = set(os.getenv("IGNORE_ARCHES", "").split())
+    released: list[dict] = []
     failures: dict[str, str] = {}
     for channel, group in groups.items():
+        if reasons := _split_reasons(channel, group, channel_map, ignored_arches):
+            LOG.warning("Blocked promotion to %s: %s", channel, "; ".join(reasons))
+            blocked[channel] = reasons
+            continue
         previous: dict[str, Optional[int]] = {}
         for p in group:
             arch = p.get("arch", "unknown")
             current = channel_map.get(arch, {}).get(channel)
             previous[arch] = current.revision if current else None
+
+        # An arch with no previous revision can't be rolled back. Releasing more than one per
+        # run means a later failure could strand an earlier one with nothing to roll back to,
+        # so only the first (by arch name) goes out; the rest wait for a later run, once the
+        # first has a previous revision of its own.
+        unrecoverable = sorted(
+            (p for p in group if previous.get(p.get("arch", "unknown")) is None),
+            key=lambda p: str(p.get("arch")),
+        )
+        if len(unrecoverable) > 1:
+            deferred = unrecoverable[1:]
+            deferred_ids = {id(p) for p in deferred}
+            group = [p for p in group if id(p) not in deferred_ids]
+            for p in deferred:
+                LOG.info(
+                    "Deferring %s r%s for %s to a later run (another arch has no previous "
+                    "revision there either)",
+                    p.get("arch"),
+                    p["revision"],
+                    channel,
+                )
+
         if error := release_channel_group(channel, group, previous, dry_run=dry_run):
             LOG.error("Failed to promote %s: %s", channel, error)
             failures[channel] = error
+        else:
+            released.extend(group)
 
     LOG.info(
-        "Promotion summary: %d/%d proposals approved across %d channels "
+        "Promotion summary: %d/%d proposals released across %d channels "
         "(%d channels blocked, %d failed to release)",
-        len(approved),
+        len(released),
         len(proposals),
         len(groups),
         len(blocked),
@@ -651,7 +743,7 @@ def promote_evaluated_proposals(
         raise ChannelReleaseError(
             "; ".join(f"{channel}: {error}" for channel, error in failures.items())
         )
-    return approved
+    return released
 
 
 def release_revision(args):
@@ -690,8 +782,10 @@ def compute_test_outcome(
     if isinstance(upgrade_channels, str):
         try:
             channels = json.loads(upgrade_channels) if upgrade_channels.strip() else []
-        except (json.JSONDecodeError, TypeError):
-            channels = []
+        except json.JSONDecodeError:
+            # An unreadable matrix must not count as "no upgrade tests required".
+            LOG.warning("Could not parse upgrade channels %r", upgrade_channels)
+            channels = [upgrade_channels]
     else:
         channels = upgrade_channels or []
 
@@ -945,20 +1039,23 @@ def build_parser() -> argparse.ArgumentParser:
     propose_args.add_argument(
         "--days-in-edge-risk",
         type=int,
-        help="The number of days a revision stays in edge risk",
-        default=DAYS_TO_STAY_IN_EDGE,
+        help=f"The number of days a revision stays in edge risk (default {DAYS_TO_STAY_IN_EDGE})",
+        default=None,
     )
     propose_args.add_argument(
         "--days-in-beta-risk",
         type=int,
-        help="The number of days a revision stays in beta risk",
-        default=DAYS_TO_STAY_IN_BETA,
+        help=f"The number of days a revision stays in beta risk (default {DAYS_TO_STAY_IN_BETA})",
+        default=None,
     )
     propose_args.add_argument(
         "--days-in-candidate-risk",
         type=int,
-        help="The number of days a revision stays in candidate risk",
-        default=DAYS_TO_STAY_IN_CANDIDATE,
+        help=(
+            "The number of days a revision stays in candidate risk "
+            f"(default {DAYS_TO_STAY_IN_CANDIDATE})"
+        ),
+        default=None,
     )
     propose_args.add_argument(
         "--ignore-tracks",
@@ -978,6 +1075,15 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="Architectures to ignore when proposing revisions",
         default=[],
+    )
+    propose_args.add_argument(
+        "--promote-unreleased",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Allow promoting candidate revisions to stable even when the track has no "
+            "existing revision in stable."
+        ),
     )
     propose_args.set_defaults(func=create_proposal)
 
