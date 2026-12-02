@@ -12,7 +12,7 @@ dependencies = [
     "pydantic~=2.10.6",
     "pyyaml~=6.0.2",
     "requests~=2.33.0",
-    "semver~=3.0.2",
+    "semver>=3.0.2,<3.2.0",
     "tenacity"
 ]
 
