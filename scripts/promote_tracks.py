@@ -36,8 +36,9 @@ Expects snapcraft to be logged in with sufficient permissions, if not dry-runnin
 The script only targets releases. The 'latest' track is ignored.
 Each revision is promoted after being at a risk level for a certain amount of days.
 The script will only promote a revision to stable if there is already another revision
-   for this track at stable.
-The first stable release for each track requires blessing from SolQA and is promoted manually.
+   for this track at stable, unless --promote-unreleased is set.
+The first stable release for each track requires blessing from SolQA and is promoted manually
+   or via --promote-unreleased.
 --ignore-tracks entries are `PATTERN` (frozen: never promoted at any risk level) or
    `PATTERN:CEILING` (capped: promoted normally up through CEILING, never past it),
    where CEILING is one of edge, beta, or candidate.
@@ -55,8 +56,6 @@ AUTO_PROMOTION_IGNORE_TRACKS = [
     r"^1\.\d{2}-moonray$",
     r"^1\.30(-.*)?$",
     r"^1\.31(-.*)?$",
-    r"1\.36-classic:candidate",
-    r"1\.37-classic:candidate",
 ]
 # The snap risk levels, used to find the next risk level for a revision.
 RISK_LEVELS = ["edge", "beta", "candidate", "stable"]
@@ -239,6 +238,17 @@ def resolve_propose_inputs(args) -> argparse.Namespace:
         else:
             args.ignore_tracks = []
 
+    if getattr(args, "promote_unreleased", None) is None:
+        raw_unreleased = os.getenv("PROMOTE_UNRELEASED")
+        env_unreleased = (raw_unreleased or "").strip().lower()
+        if env_unreleased in ("1", "true", "yes"):
+            args.promote_unreleased = True
+        elif env_unreleased in ("", "0", "false", "no"):
+            args.promote_unreleased = False
+        else:
+            raise ValueError(
+                f"Invalid PROMOTE_UNRELEASED value {raw_unreleased!r}; expected true or false"
+            )
     return args
 
 
@@ -317,6 +327,7 @@ def _create_arch_proposals(
     proposals = []
     ignored_tracks = IGNORE_TRACKS + getattr(args, "ignore_tracks", [])
     ignored_arches = getattr(args, "ignore_arches", [])
+    promote_unreleased = bool(getattr(args, "promote_unreleased", False))
     days_to_stay_in_risk = {
         "edge": args.days_in_edge_risk,
         "beta": args.days_in_beta_risk,
@@ -342,7 +353,6 @@ def _create_arch_proposals(
         ]
         return min(matches, default=(unrestricted, None))
 
-    latest_upstream_stable = k8s.get_latest_stable()
     for channel_info in sorted(channels.values(), key=sorter, reverse=True):
         track = channel_info.channel.track
         risk = channel_info.risk
@@ -367,7 +377,6 @@ def _create_arch_proposals(
             chan_log.debug("Skipping ignored architecture")
             continue
 
-        held = max_risk_index < unrestricted
         if RISK_LEVELS.index(next_risk) > max_risk_index:
             chan_log.info(
                 f"Skipping promotion of track '{track}' past {RISK_LEVELS[max_risk_index]} "
@@ -387,9 +396,6 @@ def _create_arch_proposals(
                     )
                     if stale_skips is not None:
                         stale_skips[f"{track}/{next_risk}"].append(arch)
-                        if not bool(channels.get(f"{track}/stable", EMPTY_CHANNEL).revision):
-                            stale_skips[f"{track}/candidate"].append(arch)
-                            stale_skips[f"{track}/stable"].append(arch)
                     continue
 
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -437,38 +443,18 @@ def _create_arch_proposals(
             proposal["lxd-images"] = [f"ubuntu:{s}" for s in profile.lxd_series[next_risk]]
             return proposal
 
-        # Whenever there's a new stable upstream release, we'll skip purgatory
-        # and promote it to all risk levels, including stable.
-        # We'll only do this for the latest upstream release
-        # and channels that do not have a stable release yet.
-        # A track capped below stable never takes this fast path: since it
-        # never reaches stable, revision_in_stable would stay False forever,
-        # and this branch would otherwise re-fire on every new patch, skipping
-        # the beta/candidate purgatory soak entirely.
         if not revision_in_stable:
             k8s_version = channel_info.version
-
-            if new_patch_in_edge and k8s_version == latest_upstream_stable and not held:
-                chan_log.info(
-                    f"{track}/edge contains a stable upstream release: {k8s_version}, "
-                    "we'll skip purgatory and promote it to all risk levels "
-                    "(including stable)."
-                )
-                for proposed_risk in ("beta", "candidate", "stable"):
-                    chan_log.info(
-                        "Promotes rev=%-5s arch=%s to %s",
-                        revision,
-                        arch,
-                        proposed_risk,
-                    )
-                    proposal = _get_proposal(next_risk=proposed_risk)
-                    proposals.append(proposal)
-                continue
-
-            if not k8s.is_stable_release(k8s_version):
+            if not k8s_version or not k8s.is_stable_release(k8s_version):
                 chan_log.info(
                     f"{track}/{risk} contains pre-release: {k8s_version}, "
                     "automatic promotion disabled."
+                )
+                continue
+            if next_risk == "stable" and not promote_unreleased:
+                chan_log.info(
+                    f"Skipping promotion of '{track}' to stable "
+                    "(no existing stable revision; pass --promote-unreleased to override)"
                 )
                 continue
         if purgatory_complete or new_patch_in_edge:
@@ -1089,6 +1075,15 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="Architectures to ignore when proposing revisions",
         default=[],
+    )
+    propose_args.add_argument(
+        "--promote-unreleased",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Allow promoting candidate revisions to stable even when the track has no "
+            "existing revision in stable."
+        ),
     )
     propose_args.set_defaults(func=create_proposal)
 

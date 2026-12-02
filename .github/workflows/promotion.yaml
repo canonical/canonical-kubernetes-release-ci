@@ -50,6 +50,12 @@ on:
         required: false
         description: |-
           Why override_tests is set, recorded in the workflow log for audit
+      promote_unreleased:
+        type: boolean
+        default: false
+        description: |-
+          Allow promoting candidate revisions to stable even when the track has
+          no existing revision in stable
 
   schedule:
     - cron: '0 0 * * *'  # Runs every midnight
@@ -88,6 +94,7 @@ jobs:
           DAYS_IN_CANDIDATE_RISK: ${{ inputs.days_in_candidate_risk }}
           IGNORE_TRACKS: ${{ inputs.ignore_tracks }}
           IGNORE_ARCHES: ${{ inputs.ignore_architectures }}
+          PROMOTE_UNRELEASED: ${{ inputs.promote_unreleased }}
         run: |
           tox -e runner -- \
             scripts/promote_tracks.py $DRY_RUN_FLAG \
