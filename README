@@ -6,10 +6,10 @@ anonymous API rate limit can stop proposal generation before tests run.
 
 ## OpenStack SQA addons
 
-For 1.36, the generated `config/manifest_canonicalk8s_openstack.yaml` uses
-`ubuntu@24.04` (Noble) and `1.36/stable` for `openstack-integrator`, `cinder-csi`,
-and `openstack-cloud-controller`, independently of the Kubernetes charms' test
-base and channel. Other tracks keep the Terraform defaults.
+For tracks 1.36 and later, the generated `config/manifest_canonicalk8s_openstack.yaml`
+uses `ubuntu@24.04` (Noble) and `<track>/stable` for `openstack-integrator`,
+`cinder-csi`, and `openstack-cloud-controller`, independently of the Kubernetes
+charms' test base and channel. Older tracks keep the Terraform defaults.
 
 The generator reuses existing SQA addons by name. Updating the template does
 not replace an addon already uploaded to SQA.

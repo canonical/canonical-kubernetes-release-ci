@@ -59,3 +59,10 @@ def test_disabled_tracks_is_a_set_of_version_tuples():
     # AttributeError if the constant is ever removed instead of emptied.
     assert isinstance(util.DISABLED_TRACKS, set)
     assert (1, 36) not in util.DISABLED_TRACKS
+
+
+def test_patch_sqa_variables_openstack_charms_track():
+    assert util.patch_sqa_variables("1.35", {})["openstack_charms_track"] is None
+    assert util.patch_sqa_variables("1.36", {})["openstack_charms_track"] == "1.36"
+    assert util.patch_sqa_variables("1.37", {})["openstack_charms_track"] == "1.37"
+    assert util.patch_sqa_variables("2.0", {})["openstack_charms_track"] == "2.0"

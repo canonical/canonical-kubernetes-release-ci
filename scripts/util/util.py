@@ -21,6 +21,9 @@ TIP_BRANCH = re.compile(
 DISABLED_TRACKS: set[tuple[int, int]] = set()
 EXEC_TIMEOUT = 60
 
+# First Kubernetes track whose SQA addons pin the OpenStack charms to <track>/stable on Noble.
+OPENSTACK_CHARMS_PIN_FROM = (1, 36)
+
 
 def flavors(path: str) -> list[str]:
     """Return a sorted list of available flavors in the given directory."""
@@ -98,8 +101,13 @@ def patch_sqa_variables(track: str, variables):
         **variables,
     }
 
+    variables["openstack_charms_track"] = None
+
     if m := re.match(r"^(\d+)\.(\d+)", track):
-        if tuple(map(int, m.groups())) <= (1, 32):
+        version = tuple(map(int, m.groups()))
+        if version >= OPENSTACK_CHARMS_PIN_FROM:
+            variables["openstack_charms_track"] = track
+        if version <= (1, 32):
             # For channels <= 1.32 we use underscore names
             variables["app"] = lambda name: name.replace("-", "_")
             # Also, channels <=1.32 require a model name enclosed in quotes.

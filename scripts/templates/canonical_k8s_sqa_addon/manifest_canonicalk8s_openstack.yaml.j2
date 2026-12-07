@@ -7,9 +7,9 @@
     channel: {{ channel }}
     revision: {{ k8s_worker_revision }}
 {% for charm in ("openstack-integrator", "cinder-csi", "openstack-cloud-controller") -%}
-{{ app(charm) }}:{% if channel.startswith("1.36/") %}
+{{ app(charm) }}:{% if openstack_charms_track %}
     base: ubuntu@24.04
-    channel: 1.36/stable
+    channel: {{ openstack_charms_track }}/stable
 {% else %} {}
 {% endif -%}
 {% endfor -%}
