@@ -78,10 +78,28 @@ def test_patch_sqa_variables_openstack_charms_unpinned_tracks():
     assert _pins("2.0") == {}
 
 
-def test_patch_sqa_variables_openstack_charms_base_is_capped():
-    assert _pins("1.36", "26.04")["cinder-csi"]["base"] == "24.04"
-    assert _pins("1.35", "22.04")["cinder-csi"]["base"] == "22.04"
-    assert _pins("1.32", "24.04")["cinder-csi"]["base"] == "22.04"
+def test_supported_bases():
+    assert util.supported_bases((1, 31)) is None
+    assert util.supported_bases((1, 32)) == ((20, 4), (26, 4))
+    assert util.supported_bases((1, 35)) == ((22, 4), (26, 4))
+    assert util.supported_bases((1, 36)) == ((24, 4), (26, 4))
+    assert util.supported_bases((1, 41)) == ((24, 4), (26, 4))
+    assert util.supported_bases((1, 42)) is None
+
+
+def test_patch_sqa_variables_openstack_charms_base_ignores_k8s_test_base():
+    for k8s_base in ("20.04", "22.04", "24.04", "26.04"):
+        assert _pins("1.36", k8s_base)["cinder-csi"]["base"] == "24.04"
+        assert _pins("1.33", k8s_base)["cinder-csi"]["base"] == "24.04"
+        assert _pins("1.32", k8s_base)["cinder-csi"]["base"] == "22.04"
+
+
+def test_patch_sqa_variables_openstack_charms_base_follows_published_bases():
+    with mock.patch.object(util, "OPENSTACK_CHARMS_DEFAULT_MAX_BASE", (26, 4)):
+        assert _pins("1.36")["cinder-csi"]["base"] == "26.04"
+        assert _pins("1.32")["cinder-csi"]["base"] == "22.04"
+    with mock.patch.object(util, "OPENSTACK_CHARMS_DEFAULT_MAX_BASE", (22, 4)):
+        assert _pins("1.36") == {}
 
 
 def test_patch_sqa_variables_openstack_charms_without_stable_release():
@@ -90,5 +108,9 @@ def test_patch_sqa_variables_openstack_charms_without_stable_release():
     assert set(pins) == {"cinder-csi", "openstack-cloud-controller"}
 
 
-def test_openstack_charms_gate_is_a_released_range():
+def test_openstack_charms_gate_is_a_released_range_with_a_base_policy():
     assert util.OPENSTACK_CHARMS_FIRST_TRACK <= util.OPENSTACK_CHARMS_LATEST_STABLE
+    for minor in range(
+        util.OPENSTACK_CHARMS_FIRST_TRACK[1], util.OPENSTACK_CHARMS_LATEST_STABLE[1] + 1
+    ):
+        assert util.supported_bases((1, minor)) is not None
