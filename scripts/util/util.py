@@ -21,8 +21,17 @@ TIP_BRANCH = re.compile(
 DISABLED_TRACKS: set[tuple[int, int]] = set()
 EXEC_TIMEOUT = 60
 
-# First Kubernetes track whose SQA addons pin the OpenStack charms to <track>/stable on Noble.
-OPENSTACK_CHARMS_PIN_FROM = (1, 36)
+# SQA addons pin the OpenStack charms to <track>/stable for tracks in
+# [OPENSTACK_CHARMS_FIRST_TRACK, OPENSTACK_CHARMS_LATEST_STABLE]. Bump the latter once the
+# charms publish <track>/stable; newer tracks keep the Terraform defaults until then.
+OPENSTACK_CHARMS = ("openstack-integrator", "cinder-csi", "openstack-cloud-controller")
+OPENSTACK_CHARMS_FIRST_TRACK = (1, 32)
+OPENSTACK_CHARMS_LATEST_STABLE = (1, 36)
+# Newest Ubuntu base published by the charms, by track.
+OPENSTACK_CHARMS_DEFAULT_MAX_BASE = (24, 4)
+OPENSTACK_CHARMS_MAX_BASE: dict[tuple[int, int], tuple[int, int]] = {(1, 32): (22, 4)}
+# Charms without a <track>/stable release on Charmhub.
+OPENSTACK_CHARMS_NO_STABLE: dict[tuple[int, int], set[str]] = {(1, 34): {"openstack-integrator"}}
 
 
 def flavors(path: str) -> list[str]:
@@ -93,6 +102,21 @@ def upstream_prerelease_to_snap_track(prerelease: str) -> str:
     return track
 
 
+def _openstack_charms_pins(track: str, version: tuple[int, int], base: Optional[str]) -> dict:
+    """Return the channel and base to pin each OpenStack charm to for a released track."""
+    max_base = OPENSTACK_CHARMS_MAX_BASE.get(version, OPENSTACK_CHARMS_DEFAULT_MAX_BASE)
+    charm_base = max_base
+    if base:
+        charm_base = min(tuple(map(int, base.split("."))), max_base)
+    base_str = "{}.{:02d}".format(*charm_base)
+    skipped = OPENSTACK_CHARMS_NO_STABLE.get(version, set())
+    return {
+        charm: {"channel": f"{track}/stable", "base": base_str}
+        for charm in OPENSTACK_CHARMS
+        if charm not in skipped
+    }
+
+
 def patch_sqa_variables(track: str, variables):
     """Patch the SQA variables for the given snap track."""
     variables = {
@@ -101,12 +125,14 @@ def patch_sqa_variables(track: str, variables):
         **variables,
     }
 
-    variables["openstack_charms_track"] = None
+    variables["openstack_charms"] = {}
 
     if m := re.match(r"^(\d+)\.(\d+)", track):
         version = tuple(map(int, m.groups()))
-        if version >= OPENSTACK_CHARMS_PIN_FROM:
-            variables["openstack_charms_track"] = track
+        if OPENSTACK_CHARMS_FIRST_TRACK <= version <= OPENSTACK_CHARMS_LATEST_STABLE:
+            variables["openstack_charms"] = _openstack_charms_pins(
+                track, version, variables.get("base")
+            )
         if version <= (1, 32):
             # For channels <= 1.32 we use underscore names
             variables["app"] = lambda name: name.replace("-", "_")

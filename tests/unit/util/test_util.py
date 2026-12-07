@@ -61,8 +61,34 @@ def test_disabled_tracks_is_a_set_of_version_tuples():
     assert (1, 36) not in util.DISABLED_TRACKS
 
 
-def test_patch_sqa_variables_openstack_charms_track():
-    assert util.patch_sqa_variables("1.35", {})["openstack_charms_track"] is None
-    assert util.patch_sqa_variables("1.36", {})["openstack_charms_track"] == "1.36"
-    assert util.patch_sqa_variables("1.37", {})["openstack_charms_track"] == "1.37"
-    assert util.patch_sqa_variables("2.0", {})["openstack_charms_track"] == "2.0"
+def _pins(track, base="24.04"):
+    return util.patch_sqa_variables(track, {"base": base})["openstack_charms"]
+
+
+def test_patch_sqa_variables_openstack_charms_released_tracks():
+    pins = _pins("1.36")
+    assert set(pins) == set(util.OPENSTACK_CHARMS)
+    assert all(p == {"channel": "1.36/stable", "base": "24.04"} for p in pins.values())
+    assert _pins("1.33")["cinder-csi"]["channel"] == "1.33/stable"
+
+
+def test_patch_sqa_variables_openstack_charms_unpinned_tracks():
+    assert _pins("1.31") == {}
+    assert _pins("1.37") == {}
+    assert _pins("2.0") == {}
+
+
+def test_patch_sqa_variables_openstack_charms_base_is_capped():
+    assert _pins("1.36", "26.04")["cinder-csi"]["base"] == "24.04"
+    assert _pins("1.35", "22.04")["cinder-csi"]["base"] == "22.04"
+    assert _pins("1.32", "24.04")["cinder-csi"]["base"] == "22.04"
+
+
+def test_patch_sqa_variables_openstack_charms_without_stable_release():
+    pins = _pins("1.34")
+    assert "openstack-integrator" not in pins
+    assert set(pins) == {"cinder-csi", "openstack-cloud-controller"}
+
+
+def test_openstack_charms_gate_is_a_released_range():
+    assert util.OPENSTACK_CHARMS_FIRST_TRACK <= util.OPENSTACK_CHARMS_LATEST_STABLE
