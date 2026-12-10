@@ -151,7 +151,7 @@ def patch_sqa_variables(track: str, variables):
     variables["openstack_charms"] = {}
 
     if m := re.match(r"^(\d+)\.(\d+)", track):
-        version = tuple(map(int, m.groups()))
+        version = (int(m[1]), int(m[2]))
         if OPENSTACK_CHARMS_FIRST_TRACK <= version <= OPENSTACK_CHARMS_LATEST_STABLE:
             variables["openstack_charms"] = _openstack_charms_pins(track, version)
         if version <= (1, 32):
