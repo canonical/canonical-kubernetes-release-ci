@@ -21,6 +21,29 @@ TIP_BRANCH = re.compile(
 DISABLED_TRACKS: set[tuple[int, int]] = set()
 EXEC_TIMEOUT = 60
 
+# Ubuntu bases supported by each Kubernetes track, as (first track, last track, oldest base,
+# newest base). Keep n-1 and n LTS at release and add n+1 once it becomes available.
+UBUNTU_BASES_BY_TRACK: list[
+    tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]
+] = [
+    ((1, 32), (1, 32), (20, 4), (26, 4)),
+    ((1, 33), (1, 35), (22, 4), (26, 4)),
+    ((1, 36), (1, 41), (24, 4), (26, 4)),
+]
+
+# SQA addons pin the OpenStack charms to <track>/stable for tracks in
+# [OPENSTACK_CHARMS_FIRST_TRACK, OPENSTACK_CHARMS_LATEST_STABLE]. Bump the latter once the
+# charms publish <track>/stable; newer tracks keep the Terraform defaults until then.
+# Partner cloud testing runs on the newest LTS that the track supports and the charms publish.
+OPENSTACK_CHARMS = ("openstack-integrator", "cinder-csi", "openstack-cloud-controller")
+OPENSTACK_CHARMS_FIRST_TRACK = (1, 32)
+OPENSTACK_CHARMS_LATEST_STABLE = (1, 36)
+# Newest Ubuntu base published by the charms. Bump to (26, 4) once they publish it.
+OPENSTACK_CHARMS_DEFAULT_MAX_BASE = (24, 4)
+OPENSTACK_CHARMS_MAX_BASE: dict[tuple[int, int], tuple[int, int]] = {(1, 32): (22, 4)}
+# Charms without a <track>/stable release on Charmhub.
+OPENSTACK_CHARMS_NO_STABLE: dict[tuple[int, int], set[str]] = {(1, 34): {"openstack-integrator"}}
+
 
 def flavors(path: str) -> list[str]:
     """Return a sorted list of available flavors in the given directory."""
@@ -90,6 +113,37 @@ def upstream_prerelease_to_snap_track(prerelease: str) -> str:
     return track
 
 
+def supported_bases(version: tuple[int, int]) -> Optional[tuple[tuple[int, int], tuple[int, int]]]:
+    """Return the (oldest, newest) Ubuntu base supported by a Kubernetes track."""
+    for first, last, oldest, newest in UBUNTU_BASES_BY_TRACK:
+        if first <= version <= last:
+            return oldest, newest
+    return None
+
+
+def _openstack_charms_pins(track: str, version: tuple[int, int]) -> dict:
+    """Return the channel and base to pin each OpenStack charm to for a released track.
+
+    The track comes from the runner input (the channel under test). The risk is always
+    stable: the charms do not publish candidate channels, so the k8s risk is not followed.
+    """
+    if (bases := supported_bases(version)) is None:
+        return {}
+    oldest, newest = bases
+    charm_base = min(
+        newest, OPENSTACK_CHARMS_MAX_BASE.get(version, OPENSTACK_CHARMS_DEFAULT_MAX_BASE)
+    )
+    if charm_base < oldest:
+        return {}
+    base_str = "{}.{:02d}".format(*charm_base)
+    skipped = OPENSTACK_CHARMS_NO_STABLE.get(version, set())
+    return {
+        charm: {"channel": f"{track}/stable", "base": base_str}
+        for charm in OPENSTACK_CHARMS
+        if charm not in skipped
+    }
+
+
 def patch_sqa_variables(track: str, variables):
     """Patch the SQA variables for the given snap track."""
     variables = {
@@ -98,8 +152,14 @@ def patch_sqa_variables(track: str, variables):
         **variables,
     }
 
+    variables["openstack_charm_names"] = OPENSTACK_CHARMS
+    variables["openstack_charms"] = {}
+
     if m := re.match(r"^(\d+)\.(\d+)", track):
-        if tuple(map(int, m.groups())) <= (1, 32):
+        version = (int(m[1]), int(m[2]))
+        if OPENSTACK_CHARMS_FIRST_TRACK <= version <= OPENSTACK_CHARMS_LATEST_STABLE:
+            variables["openstack_charms"] = _openstack_charms_pins(track, version)
+        if version <= (1, 32):
             # For channels <= 1.32 we use underscore names
             variables["app"] = lambda name: name.replace("-", "_")
             # Also, channels <=1.32 require a model name enclosed in quotes.
