@@ -1,8 +1,10 @@
 import argparse
 import unittest.mock as mock
 
+import jinja2
 import semver
 import util.util as util
+import yaml
 
 
 @mock.patch("util.repo.ls_tree")
@@ -114,3 +116,45 @@ def test_openstack_charms_gate_is_a_released_range_with_a_base_policy():
         util.OPENSTACK_CHARMS_FIRST_TRACK[1], util.OPENSTACK_CHARMS_LATEST_STABLE[1] + 1
     ):
         assert util.supported_bases((1, minor)) is not None
+
+
+def test_openstack_charms_pin_uses_track_with_stable_risk_for_any_input_channel():
+    for risk in ("edge", "beta", "candidate", "stable"):
+        variables = util.patch_sqa_variables("1.36", {"base": "24.04", "channel": f"1.36/{risk}"})
+        assert variables["openstack_charms"]["cinder-csi"]["channel"] == "1.36/stable"
+
+
+def _render_openstack_manifest(track):
+    env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader("scripts/templates/canonical_k8s_sqa_addon")
+    )
+    variables = util.patch_sqa_variables(
+        track,
+        {
+            "base": "24.04",
+            "channel": f"{track}/candidate",
+            "k8s_revision": 1,
+            "k8s_worker_revision": 2,
+        },
+    )
+    return yaml.safe_load(
+        env.get_template("manifest_canonicalk8s_openstack.yaml.j2").render(variables)
+    )
+
+
+def test_openstack_manifest_renders_every_charm_from_util_list():
+    for track in ("1.31", "1.34", "1.36", "1.37"):
+        manifest = _render_openstack_manifest(track)
+        app = util.patch_sqa_variables(track, {})["app"]
+        assert {app(c) for c in util.OPENSTACK_CHARMS} <= set(manifest)
+
+
+def test_openstack_manifest_pins_and_defaults():
+    manifest = _render_openstack_manifest("1.34")
+    assert manifest["openstack-integrator"] == {}
+    assert manifest["cinder-csi"] == {"base": "ubuntu@24.04", "channel": "1.34/stable"}
+    assert _render_openstack_manifest("1.37")["cinder-csi"] == {}
+    assert _render_openstack_manifest("1.32")["cinder_csi"] == {
+        "base": "ubuntu@22.04",
+        "channel": "1.32/stable",
+    }

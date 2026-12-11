@@ -122,7 +122,11 @@ def supported_bases(version: tuple[int, int]) -> Optional[tuple[tuple[int, int],
 
 
 def _openstack_charms_pins(track: str, version: tuple[int, int]) -> dict:
-    """Return the channel and base to pin each OpenStack charm to for a released track."""
+    """Return the channel and base to pin each OpenStack charm to for a released track.
+
+    The track comes from the runner input (the channel under test). The risk is always
+    stable: the charms do not publish candidate channels, so the k8s risk is not followed.
+    """
     if (bases := supported_bases(version)) is None:
         return {}
     oldest, newest = bases
@@ -148,6 +152,7 @@ def patch_sqa_variables(track: str, variables):
         **variables,
     }
 
+    variables["openstack_charm_names"] = OPENSTACK_CHARMS
     variables["openstack_charms"] = {}
 
     if m := re.match(r"^(\d+)\.(\d+)", track):
