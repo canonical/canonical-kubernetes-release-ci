@@ -6,6 +6,11 @@
     base: ubuntu@{{ base }}
     channel: {{ channel }}
     revision: {{ k8s_worker_revision }}
-{{app("openstack-integrator")}}: {}
-{{app("cinder-csi")}}: {}
-{{app("openstack-cloud-controller")}}: {}
+{% for charm in openstack_charm_names -%}
+{% set pin = openstack_charms.get(charm) -%}
+{{ app(charm) }}:{% if pin %}
+    base: ubuntu@{{ pin.base }}
+    channel: {{ pin.channel }}
+{% else %} {}
+{% endif -%}
+{% endfor -%}
