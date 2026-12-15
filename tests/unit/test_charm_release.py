@@ -85,3 +85,26 @@ def test_no_new_release_no_action(mock_sqa, mock_charmhub):
     charm_release.process_track("1.32", mock_args)
     mock_sqa.start_release_test.assert_not_called()
     mock_charmhub.promote_charm.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "track, expected",
+    [
+        ("1.32", charm_release.ProcessState.PROCESS_IN_PROGRESS),
+        ("1.33", charm_release.ProcessState.PROCESS_UNCHANGED),
+    ],
+)
+def test_only_focal_revision_changed(track, expected):
+    def find_revision(charm, channel, arch, base):
+        if base == "20.04":
+            return 101 if channel.endswith("/candidate") else 100
+        if base == "22.04":
+            return 102
+        return None
+
+    args = MagicMock(from_risk="candidate", to_risk="stable", dry_run=True, charms=["k8s"])
+    with (
+        patch.object(charmhub, "find_revision", side_effect=find_revision),
+        patch.object(sqa, "current_test_plan_instance_status", return_value=None),
+    ):
+        assert charm_release.process_track(track, args) == expected
