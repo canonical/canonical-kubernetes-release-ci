@@ -206,8 +206,12 @@ def get_revision_matrix(charm_name: str, channel: str) -> RevisionMatrix:
     """Get the revision of a charm in a channel."""
     log.info(f"Querying Charmhub to get revisions of {charm_name} in {channel}...")
 
+    bases = ["22.04", "24.04", "26.04", "28.04", "30.04"]
+    if channel.startswith("1.32/"):
+        bases.insert(0, "20.04")
+
     revision_matrix = RevisionMatrix()
-    for base in ["22.04", "24.04", "26.04", "28.04", "30.04"]:
+    for base in bases:
         for arch in ["amd64", "arm64"]:
             if revision := find_revision(charm_name, channel, arch, base):
                 revision_matrix.set(arch, base, revision)

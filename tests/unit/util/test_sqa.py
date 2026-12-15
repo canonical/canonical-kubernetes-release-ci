@@ -10,6 +10,7 @@ from util.sqa import (
     _product_versions,
     _test_plan_instances,
     create_build,
+    get_series,
 )
 
 
@@ -23,6 +24,10 @@ def mock_weebl_run():
 def mock_create_addon():
     with patch("util.sqa._create_addon") as mock:
         yield mock
+
+
+def test_focal_series():
+    assert get_series("20.04") == "focal"
 
 
 def test_product_versions(mock_weebl_run):
